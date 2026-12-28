@@ -2,6 +2,7 @@ use std::path::Path;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use flagme_api::AppState;
 use http_body_util::BodyExt as _;
 use service_core::contracts::health::{DB, OVERALL};
 use service_core::health::{Serving, health_reporter, uds_channel};
@@ -25,6 +26,7 @@ impl Drop for Iam {
     }
 }
 
+/// webauthn-Ersatz ist derselbe Server: Er meldet nur seinen Gesamtzustand.
 async fn start_iam(path: &Path, overall: Serving, db: Serving) -> Iam {
     let _ = std::fs::remove_file(path);
     let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
@@ -55,7 +57,11 @@ async fn send(iam: &Channel, method: &str, uri: &str, ids: &[&str]) -> Reply {
     for id in ids {
         request = request.header("X-Request-ID", *id);
     }
-    let response = flagme_api::router(iam.clone())
+    let state = AppState {
+        iam: iam.clone(),
+        webauthn: iam.clone(),
+    };
+    let response = flagme_api::router(state)
         .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -110,7 +116,7 @@ async fn iam_stops_and_returns_without_api_restart() {
     let healthy = (
         StatusCode::OK,
         "OK".to_owned(),
-        serde_json::json!({"api": "healthy", "iam": "healthy", "db": "healthy"}),
+        serde_json::json!({"api": "healthy", "iam": "healthy", "db": "healthy", "webauthn": "healthy"}),
     );
 
     let task = start_iam(&path, Serving::Serving, Serving::Serving).await;
@@ -121,7 +127,7 @@ async fn iam_stops_and_returns_without_api_restart() {
     let down = (
         StatusCode::SERVICE_UNAVAILABLE,
         "SERVICE_DEGRADED".to_owned(),
-        serde_json::json!({"api": "healthy", "iam": "unhealthy", "db": "unknown"}),
+        serde_json::json!({"api": "healthy", "iam": "unhealthy", "db": "unknown", "webauthn": "unhealthy"}),
     );
     assert_eq!(eventually(&iam, &down).await, down);
 
@@ -139,7 +145,7 @@ async fn database_down() {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "SERVICE_DEGRADED".to_owned(),
-            serde_json::json!({"api": "healthy", "iam": "unhealthy", "db": "unhealthy"}),
+            serde_json::json!({"api": "healthy", "iam": "unhealthy", "db": "unhealthy", "webauthn": "unhealthy"}),
         )
     );
 }
