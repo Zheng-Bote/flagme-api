@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use service_core::contracts::ApiCode;
-use service_core::contracts::common::v1::principal::Kind;
+use service_core::contracts::common::v1::{Principal, principal::Kind};
 use service_core::contracts::iam::v1::auth_service_client::AuthServiceClient;
 use service_core::contracts::iam::v1::{
     FinishLoginRequest, FinishSetupRequest, LogoutRequest, ResolveSessionRequest,
@@ -155,6 +155,15 @@ fn ceremony(ceremony_id: String, options_json: &str) -> Result<Ceremony, Failure
     })
 }
 
+fn me(principal: Option<Principal>) -> Option<Me> {
+    match principal?.kind? {
+        Kind::User(user) => Some(Me {
+            user_id: user.user_id,
+        }),
+        Kind::Anonymous(_) => None,
+    }
+}
+
 /// Löst die Session bei jedem Request neu über iam auf (AD-8).
 async fn resolve(iam: Channel, session_token: &str) -> Result<Me, Failure> {
     let resolved = client(iam)
@@ -164,32 +173,20 @@ async fn resolve(iam: Channel, session_token: &str) -> Result<Me, Failure> {
         .await
         .map_err(|s| failure(&s, (Code::Unauthenticated, Failure::Unauthenticated)))?
         .into_inner();
-    match resolved.principal.and_then(|p| p.kind) {
-        Some(Kind::User(user)) => Ok(Me {
-            user_id: user.user_id,
-        }),
-        _ => Err(Failure::Unauthenticated),
-    }
+    me(resolved.principal).ok_or(Failure::Unauthenticated)
 }
 
 /// Antwort nach Einrichtung oder Anmeldung, bei Erfolg mit Cookie.
-async fn signed_in(
-    iam: Channel,
+fn signed_in(
     id: RequestId,
     title: &'static str,
-    session: Result<String, Failure>,
+    session: Result<(String, Option<Principal>), Failure>,
 ) -> Response {
-    let token = match session {
-        Ok(token) => token,
+    let (token, principal) = match session {
+        Ok(session) => session,
         Err(failure) => return failure.respond(id),
     };
-    let me = match resolve(iam, &token).await {
-        Ok(me) => me,
-        // Eben ausgestellt: Eine Ablehnung ist hier kein Fehler der Person.
-        Err(Failure::Unauthenticated) => return Failure::Unavailable.respond(id),
-        Err(failure) => return failure.respond(id),
-    };
-    let Some(value) = cookie::set(&token) else {
+    let (Some(me), Some(value)) = (me(principal), cookie::set(&token)) else {
         return Failure::Internal.respond(id);
     };
     with_cookie(respond(id, title, "Du bist angemeldet.", Ok(me)), value)
@@ -227,15 +224,16 @@ pub async fn finish_setup(
     let Ok(Json(body)) = body else {
         return Failure::InvalidRequest.respond(id);
     };
-    let session = client(state.iam.clone())
+    let session = client(state.iam)
         .finish_setup(FinishSetupRequest {
             ceremony_id: body.ceremony_id.to_string(),
             response_json: Value::Object(body.credential).to_string(),
         })
         .await
-        .map(|r| r.into_inner().session_token)
+        .map(tonic::Response::into_inner)
+        .map(|r| (r.session_token, r.principal))
         .map_err(|s| failure(&s, (Code::InvalidArgument, Failure::SetupFailed)));
-    signed_in(state.iam, id, "Passkey eingerichtet", session).await
+    signed_in(id, "Passkey eingerichtet", session)
 }
 
 pub async fn start_login(
@@ -264,15 +262,16 @@ pub async fn finish_login(
     let Ok(Json(body)) = body else {
         return Failure::InvalidRequest.respond(id);
     };
-    let session = client(state.iam.clone())
+    let session = client(state.iam)
         .finish_login(FinishLoginRequest {
             ceremony_id: body.ceremony_id.to_string(),
             response_json: Value::Object(body.credential).to_string(),
         })
         .await
-        .map(|r| r.into_inner().session_token)
+        .map(tonic::Response::into_inner)
+        .map(|r| (r.session_token, r.principal))
         .map_err(|s| failure(&s, (Code::InvalidArgument, Failure::LoginFailed)));
-    signed_in(state.iam, id, "Angemeldet", session).await
+    signed_in(id, "Angemeldet", session)
 }
 
 pub async fn logout(

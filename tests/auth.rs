@@ -73,6 +73,7 @@ impl AuthService for FakeIam {
         ))?;
         Ok(Response::new(FinishSetupResponse {
             session_token: SESSION.into(),
+            principal: Some(Principal { kind: Some(user()) }),
         }))
     }
     async fn start_login(
@@ -96,6 +97,7 @@ impl AuthService for FakeIam {
         ))?;
         Ok(Response::new(FinishLoginResponse {
             session_token: SESSION.into(),
+            principal: Some(Principal { kind: Some(user()) }),
         }))
     }
     async fn resolve_session(
@@ -105,10 +107,7 @@ impl AuthService for FakeIam {
         let token = r.into_inner().session_token;
         self.called(format!("resolve_session {token}"))?;
         let kind = match token.as_str() {
-            SESSION => Kind::User(UserPrincipal {
-                user_id: USER.into(),
-                ..Default::default()
-            }),
+            SESSION => user(),
             ANONYMOUS => Kind::Anonymous(AnonymousPrincipal::default()),
             _ => return Err(Status::unauthenticated("geheimer Grund")),
         };
@@ -123,6 +122,13 @@ impl AuthService for FakeIam {
         self.called(format!("logout {}", r.into_inner().session_token))?;
         Ok(Response::new(LogoutResponse {}))
     }
+}
+
+fn user() -> Kind {
+    Kind::User(UserPrincipal {
+        user_id: USER.into(),
+        ..Default::default()
+    })
 }
 
 struct Api {
@@ -239,6 +245,8 @@ async fn setup_and_login_set_the_session_cookie() {
             api.calls()[1],
             format!(r#"finish_{kind} {CEREMONY} {{"rawId":"AQ"}}"#)
         );
+        // Nach dem Abschluss kann nichts mehr scheitern: kein weiterer Aufruf.
+        assert_eq!(api.calls().len(), 2);
     }
 }
 
@@ -360,4 +368,12 @@ async fn health_shows_a_missing_webauthn() {
         reply.body["data"],
         json!({"api": "healthy", "iam": "healthy", "db": "healthy", "webauthn": "unhealthy"})
     );
+}
+
+#[tokio::test]
+async fn defects_are_500() {
+    let api = api(FakeIam::failing(Code::Internal)).await;
+    api.post("/api/v1/login/start", &json!({}))
+        .await
+        .failed(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR");
 }
