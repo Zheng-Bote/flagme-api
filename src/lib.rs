@@ -1,24 +1,55 @@
-//! Öffentliche HTTP-Schnittstelle (BFF). Bisher nur `/health` (Story 1).
+//! Öffentliche HTTP-Schnittstelle (BFF).
 
+pub mod auth;
+mod cookie;
 pub mod envelope;
 pub mod health;
 pub mod request_id;
 
-use axum::routing::get;
-use axum::{Extension, Router, http::StatusCode, middleware};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Extension, Router, middleware};
 use service_core::contracts::ApiCode;
 use tonic::transport::Channel;
 
 use envelope::Envelope;
 use request_id::RequestId;
 
-pub fn router(iam: Channel) -> Router {
+/// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub iam: Channel,
+    /// Nur für `/health`; Passkeys prüft webauthn allein im Auftrag von iam.
+    pub webauthn: Channel,
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health::get_health))
+        .route("/api/v1/setup/start", post(auth::start_setup))
+        .route("/api/v1/setup/finish", post(auth::finish_setup))
+        .route("/api/v1/login/start", post(auth::start_login))
+        .route("/api/v1/login/finish", post(auth::finish_login))
+        .route("/api/v1/logout", post(auth::logout))
+        .route("/api/v1/me", get(auth::get_me))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::map_response(no_store))
         .layer(middleware::from_fn(request_id::assign))
-        .with_state(iam)
+        .with_state(state)
+}
+
+/// Keine Antwort der api gehört in einen Cache.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn not_found(Extension(id): Extension<RequestId>) -> Envelope<()> {

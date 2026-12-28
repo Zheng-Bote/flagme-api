@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::Context as _;
+use flagme_api::AppState;
 use serde::Deserialize;
 use service_core::health::uds_channel;
 use service_core::{listen, settings, shutdown};
@@ -11,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 struct Settings {
     socket: PathBuf,
     iam_socket: PathBuf,
+    webauthn_socket: PathBuf,
     /// Nur für den Angular-Dev-Server; in Linux-Builds unbekannt und damit ein Fehler.
     #[cfg(target_os = "macos")]
     dev_http_port: u16,
@@ -22,7 +24,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let settings: Settings = settings::read(&settings::path_from_args()?)?;
-    let router = flagme_api::router(uds_channel(settings.iam_socket));
+    let router = flagme_api::router(AppState {
+        iam: uds_channel(settings.iam_socket),
+        webauthn: uds_channel(settings.webauthn_socket),
+    });
 
     let stop = shutdown::signal_received()?;
     let listener = listen::service_listener(&settings.socket).await?;
