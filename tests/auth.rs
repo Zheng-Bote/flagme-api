@@ -7,6 +7,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use flagme_api::AppState;
+use flagme_api::audit::Wake;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use service_core::client::channel;
@@ -201,6 +202,7 @@ async fn api(iam: FakeIam) -> Api {
         state: AppState {
             iam: channel(path, "api"),
             webauthn: channel(dir.path().join("webauthn.sock"), "api"),
+            audit: Wake::default(),
         },
         iam,
         _dir: dir,
@@ -239,6 +241,14 @@ impl Api {
             .header(header::COOKIE, cookie)
             .body(Body::empty());
         self.send(request.unwrap()).await
+    }
+
+    /// Wurde der Abholer des Audit-Logs seit der letzten Frage geweckt?
+    async fn woken(&self) -> bool {
+        let called = self.state.audit.called();
+        tokio::time::timeout(Duration::from_millis(50), called)
+            .await
+            .is_ok()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -444,6 +454,28 @@ async fn logout_ends_the_session_and_removes_the_cookie() {
         );
     }
     assert_eq!(api.calls(), ["logout sitzung-1"]);
+}
+
+#[tokio::test]
+async fn only_changes_in_iam_wake_the_audit_log() {
+    const COOKIE: &str = "__Host-flagme_session=sitzung-1";
+    let ok = api(FakeIam::default()).await;
+    for path in ["/api/v1/setup/finish", "/api/v1/login/finish"] {
+        ok.post(path, &finish_body()).await;
+        assert!(ok.woken().await, "{path}");
+    }
+    ok.with_cookie("POST", "/api/v1/logout", COOKIE).await;
+    assert!(ok.woken().await);
+
+    ok.post("/api/v1/login/start", &json!({})).await;
+    ok.with_cookie("GET", "/api/v1/me", COOKIE).await;
+    ok.with_cookie("POST", "/api/v1/logout", "a=1").await;
+    assert!(!ok.woken().await);
+
+    let failing = api(FakeIam::failing(Code::Unavailable)).await;
+    failing.post("/api/v1/login/finish", &finish_body()).await;
+    failing.with_cookie("POST", "/api/v1/logout", COOKIE).await;
+    assert!(!failing.woken().await);
 }
 
 #[tokio::test]
