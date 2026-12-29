@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use service_core::client::Channel;
 use service_core::contracts::ApiCode;
 use service_core::contracts::common::v1::{Principal, principal::Kind};
 use service_core::contracts::iam::v1::auth_service_client::AuthServiceClient;
@@ -14,8 +15,8 @@ use service_core::contracts::iam::v1::{
     FinishLoginRequest, FinishSetupRequest, LogoutRequest, ResolveSessionRequest,
     StartLoginRequest, StartSetupRequest,
 };
+use service_core::rejection;
 use tonic::Code;
-use tonic::transport::Channel;
 use uuid::Uuid;
 
 use crate::envelope::Envelope;
@@ -111,17 +112,32 @@ impl Failure {
     }
 }
 
-/// `rejected` gilt für den Code, mit dem iam diesen Schritt fachlich ablehnt.
-fn failure(status: &tonic::Status, rejected: (Code, Failure)) -> Failure {
+/// Antwort, wenn die Zeit der Anfrage abgelaufen ist.
+pub(crate) fn unavailable(id: RequestId) -> Response {
+    Failure::Unavailable.respond(id)
+}
+
+/// Eine fachliche Ablehnung nennt ihren Grund, die Verträge bestimmen den Code dazu.
+/// Ohne Grund ist es ein Ausfall oder Defekt.
+fn failure(status: &tonic::Status) -> Failure {
     let code = status.code();
-    if code == rejected.0 {
-        return rejected.1;
-    }
-    tracing::error!(?code, "iam-Aufruf fehlgeschlagen");
-    if code == Code::Internal {
-        Failure::Internal
-    } else {
-        Failure::Unavailable
+    let Some(reason) = rejection::reason(status) else {
+        tracing::error!(?code, "iam-Aufruf fehlgeschlagen");
+        return if code == Code::Internal {
+            Failure::Internal
+        } else {
+            Failure::Unavailable
+        };
+    };
+    match reason.api_code() {
+        Some(ApiCode::SetupLinkInvalid) => Failure::LinkInvalid,
+        Some(ApiCode::SetupFailed) => Failure::SetupFailed,
+        Some(ApiCode::LoginFailed) => Failure::LoginFailed,
+        Some(ApiCode::Unauthenticated) => Failure::Unauthenticated,
+        _ => {
+            tracing::error!(?code, "iam nennt einen unbekannten Grund");
+            Failure::Internal
+        }
     }
 }
 
@@ -171,7 +187,7 @@ async fn resolve(iam: Channel, session_token: &str) -> Result<Me, Failure> {
             session_token: session_token.to_owned(),
         })
         .await
-        .map_err(|s| failure(&s, (Code::Unauthenticated, Failure::Unauthenticated)))?
+        .map_err(|s| failure(&s))?
         .into_inner();
     me(resolved.principal).ok_or(Failure::Unauthenticated)
 }
@@ -205,7 +221,7 @@ pub async fn start_setup(
             link_token: body.token,
         })
         .await
-        .map_err(|s| failure(&s, (Code::NotFound, Failure::LinkInvalid)))
+        .map_err(|s| failure(&s))
         .map(tonic::Response::into_inner)
         .and_then(|s| ceremony(s.ceremony_id, &s.options_json));
     respond(
@@ -232,7 +248,7 @@ pub async fn finish_setup(
         .await
         .map(tonic::Response::into_inner)
         .map(|r| (r.session_token, r.principal))
-        .map_err(|s| failure(&s, (Code::InvalidArgument, Failure::SetupFailed)));
+        .map_err(|s| failure(&s));
     signed_in(id, "Passkey eingerichtet", session)
 }
 
@@ -243,7 +259,7 @@ pub async fn start_login(
     let started = client(state.iam)
         .start_login(StartLoginRequest {})
         .await
-        .map_err(|s| failure(&s, (Code::InvalidArgument, Failure::Unavailable)))
+        .map_err(|s| failure(&s))
         .map(tonic::Response::into_inner)
         .and_then(|s| ceremony(s.ceremony_id, &s.options_json));
     respond(
@@ -270,7 +286,7 @@ pub async fn finish_login(
         .await
         .map(tonic::Response::into_inner)
         .map(|r| (r.session_token, r.principal))
-        .map_err(|s| failure(&s, (Code::InvalidArgument, Failure::LoginFailed)));
+        .map_err(|s| failure(&s));
     signed_in(id, "Angemeldet", session)
 }
 
@@ -287,7 +303,7 @@ pub async fn logout(
             .await;
         // Das Cookie bleibt dann stehen, sonst liefe die Session unbemerkt weiter.
         if let Err(status) = result {
-            return failure(&status, (Code::Unauthenticated, Failure::Unavailable)).respond(id);
+            return failure(&status).respond(id);
         }
     }
     let Some(value) = cookie::clear() else {

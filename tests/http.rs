@@ -4,12 +4,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use flagme_api::AppState;
 use http_body_util::BodyExt as _;
+use service_core::client::{Channel, channel};
 use service_core::contracts::health::{DB, OVERALL};
-use service_core::health::{Serving, health_reporter, uds_channel};
+use service_core::health::{Serving, health_reporter};
 use tokio::net::UnixListener;
 use tokio::runtime::Runtime;
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::transport::Channel;
 use tower::ServiceExt as _;
 
 const CLIENT_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -112,7 +112,7 @@ async fn health(iam: &Channel) -> Seen {
 async fn iam_stops_and_returns_without_api_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("iam.sock");
-    let iam = uds_channel(path.clone());
+    let iam = channel(path.clone(), "api");
     let healthy = (
         StatusCode::OK,
         "OK".to_owned(),
@@ -141,7 +141,7 @@ async fn database_down() {
     let path = dir.path().join("iam.sock");
     let _task = start_iam(&path, Serving::NotServing, Serving::NotServing).await;
     assert_eq!(
-        health(&uds_channel(path)).await,
+        health(&channel(path, "api")).await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "SERVICE_DEGRADED".to_owned(),
@@ -152,7 +152,7 @@ async fn database_down() {
 
 #[tokio::test]
 async fn unknown_path_and_method_use_the_envelope() {
-    let iam = uds_channel("/nonexistent.sock".into());
+    let iam = channel("/nonexistent.sock".into(), "api");
     let reply = send(&iam, "GET", "/x", &[]).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(reply.body["code"], "NOT_FOUND");
@@ -164,7 +164,7 @@ async fn unknown_path_and_method_use_the_envelope() {
 
 #[tokio::test]
 async fn request_id_is_taken_over_only_when_valid() {
-    let iam = uds_channel("/nonexistent.sock".into());
+    let iam = channel("/nonexistent.sock".into(), "api");
     assert_eq!(
         send(&iam, "GET", "/x", &[CLIENT_ID]).await.header_id,
         CLIENT_ID

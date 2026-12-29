@@ -1,11 +1,11 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use flagme_api::AppState;
 use serde::Deserialize;
-use service_core::health::uds_channel;
-use service_core::{listen, settings, shutdown};
-use tracing_subscriber::EnvFilter;
+use service_core::client::channel;
+use service_core::{listen, logging, settings, shutdown};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,14 +19,16 @@ struct Settings {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+async fn main() -> ExitCode {
+    logging::init("api");
+    logging::exit(run().await)
+}
+
+async fn run() -> anyhow::Result<()> {
     let settings: Settings = settings::read(&settings::path_from_args()?)?;
     let router = flagme_api::router(AppState {
-        iam: uds_channel(settings.iam_socket),
-        webauthn: uds_channel(settings.webauthn_socket),
+        iam: channel(settings.iam_socket, "api"),
+        webauthn: channel(settings.webauthn_socket, "api"),
     });
 
     let stop = shutdown::signal_received()?;

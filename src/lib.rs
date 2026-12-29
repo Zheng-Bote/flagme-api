@@ -11,8 +11,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
+use service_core::client::Channel;
 use service_core::contracts::ApiCode;
-use tonic::transport::Channel;
 
 use envelope::Envelope;
 use request_id::RequestId;
