@@ -2,9 +2,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
-use flagme_api::AppState;
+use flagme_api::audit::{Collector, Wake};
+use flagme_api::{AppState, SERVICE};
 use serde::Deserialize;
 use service_core::client::channel;
+use service_core::db::{self, Access};
 use service_core::{listen, logging, settings, shutdown};
 
 #[derive(Debug, Deserialize)]
@@ -13,6 +15,8 @@ struct Settings {
     socket: PathBuf,
     iam_socket: PathBuf,
     webauthn_socket: PathBuf,
+    /// Nur für das Audit-Log.
+    access: Access,
     /// Nur für den Angular-Dev-Server; in Linux-Builds unbekannt und damit ein Fehler.
     #[cfg(target_os = "macos")]
     dev_http_port: u16,
@@ -20,15 +24,23 @@ struct Settings {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    logging::init("api");
+    logging::init(SERVICE);
     logging::exit(run().await)
 }
 
 async fn run() -> anyhow::Result<()> {
     let settings: Settings = settings::read(&settings::path_from_args()?)?;
+    let options = settings
+        .access
+        .connect_options(SERVICE, "flagme-api")
+        .context("Datenbankzugang")?;
+    let iam = channel(settings.iam_socket, SERVICE);
+    let wake = Wake::default();
+    let collector = Collector::new(db::pool(options), iam.clone(), wake.clone());
     let router = flagme_api::router(AppState {
-        iam: channel(settings.iam_socket, "api"),
-        webauthn: channel(settings.webauthn_socket, "api"),
+        iam,
+        webauthn: channel(settings.webauthn_socket, SERVICE),
+        audit: wake,
     });
 
     let stop = shutdown::signal_received()?;
@@ -47,6 +59,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(listener, router) => result.context("HTTP-Server")?,
         result = dev_http => result.context("HTTP-Server für den Dev-Server")?,
+        () = collector.run() => {}
         () = stop => tracing::info!("api beendet"),
     }
     Ok(())

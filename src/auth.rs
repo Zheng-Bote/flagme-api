@@ -19,6 +19,7 @@ use service_core::rejection;
 use tonic::Code;
 use uuid::Uuid;
 
+use crate::audit::Wake;
 use crate::envelope::Envelope;
 use crate::request_id::RequestId;
 use crate::{AppState, cookie};
@@ -197,11 +198,13 @@ fn signed_in(
     id: RequestId,
     title: &'static str,
     session: Result<(String, Option<Principal>), Failure>,
+    audit: &Wake,
 ) -> Response {
     let (token, principal) = match session {
         Ok(session) => session,
         Err(failure) => return failure.respond(id),
     };
+    audit.now();
     let (Some(me), Some(value)) = (me(principal), cookie::set(&token)) else {
         return Failure::Internal.respond(id);
     };
@@ -249,7 +252,7 @@ pub async fn finish_setup(
         .map(tonic::Response::into_inner)
         .map(|r| (r.session_token, r.principal))
         .map_err(|s| failure(&s));
-    signed_in(id, "Passkey eingerichtet", session)
+    signed_in(id, "Passkey eingerichtet", session, &state.audit)
 }
 
 pub async fn start_login(
@@ -287,7 +290,7 @@ pub async fn finish_login(
         .map(tonic::Response::into_inner)
         .map(|r| (r.session_token, r.principal))
         .map_err(|s| failure(&s));
-    signed_in(id, "Angemeldet", session)
+    signed_in(id, "Angemeldet", session, &state.audit)
 }
 
 pub async fn logout(
@@ -305,6 +308,7 @@ pub async fn logout(
         if let Err(status) = result {
             return failure(&status).respond(id);
         }
+        state.audit.now();
     }
     let Some(value) = cookie::clear() else {
         return Failure::Internal.respond(id);

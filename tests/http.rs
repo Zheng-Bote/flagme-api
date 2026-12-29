@@ -3,6 +3,7 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use flagme_api::AppState;
+use flagme_api::audit::Wake;
 use http_body_util::BodyExt as _;
 use service_core::client::{Channel, channel};
 use service_core::contracts::health::{DB, OVERALL};
@@ -60,6 +61,7 @@ async fn send(iam: &Channel, method: &str, uri: &str, ids: &[&str]) -> Reply {
     let state = AppState {
         iam: iam.clone(),
         webauthn: iam.clone(),
+        audit: Wake::default(),
     };
     let response = flagme_api::router(state)
         .oneshot(request.body(Body::empty()).unwrap())

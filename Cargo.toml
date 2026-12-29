@@ -1,21 +1,28 @@
 [package]
 name = "flagme-api"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 description = "FlagMe: öffentliche HTTP-Schnittstelle"
 repository = "https://github.com/Zheng-Bote/flagme-api"
 publish = false
+default-run = "flagme-api"
+
+[[bin]]
+name = "flagme-api-migrate"
+path = "src/bin/migrate.rs"
 
 [dependencies]
 anyhow = "1"
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-service-core = { package = "flagme-service-core", version = "0.3.0", git = "https://github.com/Zheng-Bote/flagme-service-core", tag = "v0.3.0" }
+service-core = { package = "flagme-service-core", version = "0.4.0", git = "https://github.com/Zheng-Bote/flagme-service-core", tag = "v0.4.0", features = ["db"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-native-tls", "uuid"] }
+thiserror = "2"
 time = { version = "0.3", features = ["formatting", "serde"] }
-tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tonic = "=0.14.11"
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v7"] }

@@ -1,5 +1,6 @@
 //! Öffentliche HTTP-Schnittstelle (BFF).
 
+pub mod audit;
 pub mod auth;
 mod cookie;
 pub mod envelope;
@@ -13,9 +14,26 @@ use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
 use service_core::client::Channel;
 use service_core::contracts::ApiCode;
+use service_core::db::migrations_in;
+use sqlx::migrate::Migrator;
 
+use audit::Wake;
 use envelope::Envelope;
 use request_id::RequestId;
+
+/// Name in Geheimnisdateien und Logs (AD-26).
+pub const SERVICE: &str = "api";
+/// Einziges Schema der api (AD-35); Fachdaten besitzt sie nicht.
+pub const SCHEMA: &str = "audit";
+
+/// Eingebettete Migrationen; ausgeführt nur von `flagme-api-migrate`.
+#[must_use]
+pub fn migrator() -> Migrator {
+    migrations_in(SCHEMA, sqlx::migrate!("./migrations"))
+}
+
+/// Schemaversion, die dieser Stand des Service mindestens braucht.
+pub const MIN_SCHEMA_VERSION: i64 = 1;
 
 /// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -25,6 +43,8 @@ pub struct AppState {
     pub iam: Channel,
     /// Nur für `/health`; Passkeys prüft webauthn allein im Auftrag von iam.
     pub webauthn: Channel,
+    /// Nach jeder Änderung in iam, die ein Audit-Ereignis hinterlässt.
+    pub audit: Wake,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -72,4 +92,15 @@ async fn method_not_allowed(Extension(id): Extension<RequestId>) -> Envelope<()>
         "Diese Adresse unterstützt die Methode nicht.",
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_SCHEMA_VERSION, migrator};
+
+    #[test]
+    fn minimum_version_is_shipped() {
+        assert!(migrator().version_exists(MIN_SCHEMA_VERSION));
+        assert_eq!(migrator().table_name, "audit._sqlx_migrations");
+    }
 }
