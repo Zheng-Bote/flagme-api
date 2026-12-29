@@ -1,14 +1,17 @@
 //! Endpunkte, Cookie und Fehlerabbildung gegen einen iam-Ersatz.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use flagme_api::AppState;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use service_core::client::channel;
 use service_core::contracts::common::v1::{
-    AnonymousPrincipal, Principal, UserPrincipal, principal::Kind,
+    AnonymousPrincipal, ErrorReason, Principal, UserPrincipal, principal::Kind,
 };
 use service_core::contracts::health::{DB, OVERALL};
 use service_core::contracts::iam::v1::auth_service_server::{AuthService, AuthServiceServer};
@@ -17,11 +20,13 @@ use service_core::contracts::iam::v1::{
     LogoutRequest, LogoutResponse, ResolveSessionRequest, ResolveSessionResponse,
     StartLoginRequest, StartLoginResponse, StartSetupRequest, StartSetupResponse,
 };
-use service_core::health::{Serving, health_reporter, uds_channel};
+use service_core::health::{Serving, health_reporter};
+use service_core::rejection;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Code, Response, Status};
 use tower::ServiceExt as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 const USER: &str = "0198c0de-0000-7000-8000-000000000001";
 const CEREMONY: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -32,6 +37,9 @@ const ANONYMOUS: &str = "anonym";
 #[derive(Clone, Default)]
 struct FakeIam {
     fail: Option<Code>,
+    reason: Option<ErrorReason>,
+    /// Antwortet nie.
+    hang: bool,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -43,10 +51,23 @@ impl FakeIam {
         }
     }
 
-    fn called(&self, what: String) -> Result<(), Status> {
+    fn rejecting(code: Code, reason: ErrorReason) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::failing(code)
+        }
+    }
+
+    async fn called(&self, what: String) -> Result<(), Status> {
         self.calls.lock().unwrap().push(what);
-        self.fail
-            .map_or(Ok(()), |code| Err(Status::new(code, "geheimer Grund")))
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        match (self.fail, self.reason) {
+            (Some(code), Some(reason)) => Err(rejection::status(code, reason, "geheimer Grund")),
+            (Some(code), None) => Err(Status::new(code, "geheimer Grund")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -56,7 +77,8 @@ impl AuthService for FakeIam {
         &self,
         r: tonic::Request<StartSetupRequest>,
     ) -> Result<Response<StartSetupResponse>, Status> {
-        self.called(format!("start_setup {}", r.into_inner().link_token))?;
+        self.called(format!("start_setup {}", r.into_inner().link_token))
+            .await?;
         Ok(Response::new(StartSetupResponse {
             ceremony_id: CEREMONY.into(),
             options_json: r#"{"challenge":"c1"}"#.into(),
@@ -70,7 +92,8 @@ impl AuthService for FakeIam {
         self.called(format!(
             "finish_setup {} {}",
             r.ceremony_id, r.response_json
-        ))?;
+        ))
+        .await?;
         Ok(Response::new(FinishSetupResponse {
             session_token: SESSION.into(),
             principal: Some(Principal { kind: Some(user()) }),
@@ -80,7 +103,7 @@ impl AuthService for FakeIam {
         &self,
         _: tonic::Request<StartLoginRequest>,
     ) -> Result<Response<StartLoginResponse>, Status> {
-        self.called("start_login".into())?;
+        self.called("start_login".into()).await?;
         Ok(Response::new(StartLoginResponse {
             ceremony_id: CEREMONY.into(),
             options_json: r#"{"challenge":"c2"}"#.into(),
@@ -94,7 +117,8 @@ impl AuthService for FakeIam {
         self.called(format!(
             "finish_login {} {}",
             r.ceremony_id, r.response_json
-        ))?;
+        ))
+        .await?;
         Ok(Response::new(FinishLoginResponse {
             session_token: SESSION.into(),
             principal: Some(Principal { kind: Some(user()) }),
@@ -105,11 +129,17 @@ impl AuthService for FakeIam {
         r: tonic::Request<ResolveSessionRequest>,
     ) -> Result<Response<ResolveSessionResponse>, Status> {
         let token = r.into_inner().session_token;
-        self.called(format!("resolve_session {token}"))?;
+        self.called(format!("resolve_session {token}")).await?;
         let kind = match token.as_str() {
             SESSION => user(),
             ANONYMOUS => Kind::Anonymous(AnonymousPrincipal::default()),
-            _ => return Err(Status::unauthenticated("geheimer Grund")),
+            _ => {
+                return Err(rejection::status(
+                    Code::Unauthenticated,
+                    ErrorReason::SessionInvalid,
+                    "geheimer Grund",
+                ));
+            }
         };
         Ok(Response::new(ResolveSessionResponse {
             principal: Some(Principal { kind: Some(kind) }),
@@ -119,7 +149,8 @@ impl AuthService for FakeIam {
         &self,
         r: tonic::Request<LogoutRequest>,
     ) -> Result<Response<LogoutResponse>, Status> {
-        self.called(format!("logout {}", r.into_inner().session_token))?;
+        self.called(format!("logout {}", r.into_inner().session_token))
+            .await?;
         Ok(Response::new(LogoutResponse {}))
     }
 }
@@ -168,8 +199,8 @@ async fn api(iam: FakeIam) -> Api {
     );
     Api {
         state: AppState {
-            iam: uds_channel(path),
-            webauthn: uds_channel(dir.path().join("webauthn.sock")),
+            iam: channel(path, "api"),
+            webauthn: channel(dir.path().join("webauthn.sock"), "api"),
         },
         iam,
         _dir: dir,
@@ -252,24 +283,81 @@ async fn setup_and_login_set_the_session_cookie() {
 
 #[tokio::test]
 async fn rejections_have_one_answer_per_step() {
-    let gone = api(FakeIam::failing(Code::NotFound)).await;
-    gone.post("/api/v1/setup/start", &json!({"token": "x"}))
+    for (reason, grpc, path, body, status, code) in [
+        (
+            ErrorReason::SetupLinkInvalid,
+            Code::NotFound,
+            "/api/v1/setup/start",
+            json!({"token": "x"}),
+            StatusCode::GONE,
+            "SETUP_LINK_INVALID",
+        ),
+        (
+            ErrorReason::SetupRejected,
+            Code::InvalidArgument,
+            "/api/v1/setup/finish",
+            finish_body(),
+            StatusCode::BAD_REQUEST,
+            "SETUP_FAILED",
+        ),
+        (
+            ErrorReason::LoginRejected,
+            Code::InvalidArgument,
+            "/api/v1/login/finish",
+            finish_body(),
+            StatusCode::UNAUTHORIZED,
+            "LOGIN_FAILED",
+        ),
+    ] {
+        api(FakeIam::rejecting(grpc, reason))
+            .await
+            .post(path, &body)
+            .await
+            .failed(status, code);
+    }
+}
+
+/// Der Statuscode allein ist kein fachlicher Grund, und ein unbekannter Grund ein Defekt.
+#[tokio::test]
+async fn only_known_reasons_are_rejections() {
+    let unknown = FakeIam::rejecting(Code::NotFound, ErrorReason::Unspecified);
+    api(unknown)
         .await
-        .failed(StatusCode::GONE, "SETUP_LINK_INVALID");
-    let rejected = api(FakeIam::failing(Code::InvalidArgument)).await;
-    rejected
-        .post("/api/v1/setup/finish", &finish_body())
+        .post("/api/v1/setup/start", &json!({"token": "x"}))
         .await
-        .failed(StatusCode::BAD_REQUEST, "SETUP_FAILED");
-    rejected
-        .post("/api/v1/login/finish", &finish_body())
+        .failed(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR");
+    api(FakeIam::failing(Code::NotFound))
         .await
-        .failed(StatusCode::UNAUTHORIZED, "LOGIN_FAILED");
+        .post("/api/v1/setup/start", &json!({"token": "x"}))
+        .await
+        .failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn a_silent_iam_ends_as_503_within_the_budget() {
+    let api = api(FakeIam {
+        hang: true,
+        ..FakeIam::default()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    api.post("/api/v1/login/start", &json!({}))
+        .await
+        .failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
+    let ms = started.elapsed().as_millis();
+    assert!((4_900..6_000).contains(&ms), "{ms}");
+    assert_eq!(api.calls(), ["start_login"]);
 }
 
 #[tokio::test]
 async fn outages_are_503_everywhere() {
-    for code in [Code::Unavailable, Code::Cancelled, Code::Unknown] {
+    for code in [
+        Code::Unavailable,
+        Code::Cancelled,
+        Code::Unknown,
+        Code::DeadlineExceeded,
+        Code::PermissionDenied,
+    ] {
         let api = api(FakeIam::failing(code)).await;
         for (path, body) in [
             ("/api/v1/setup/start", json!({"token": "x"})),
@@ -376,4 +464,97 @@ async fn defects_are_500() {
     api.post("/api/v1/login/start", &json!({}))
         .await
         .failed(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR");
+}
+
+/// Die Anfrage beginnt, ihr Inhalt kommt aber nie an.
+#[tokio::test]
+async fn a_body_that_never_ends_is_503_within_the_budget() {
+    let api = api(FakeIam::default()).await;
+    let body = tokio_stream::pending::<Result<Vec<u8>, std::convert::Infallible>>();
+    let request = Request::post("/api/v1/login/finish")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Request-ID", CEREMONY)
+        .body(Body::from_stream(body));
+    let sent = api.send(request.unwrap());
+    let reply = tokio::time::timeout(Duration::from_secs(7), sent)
+        .await
+        .expect("kein Zeitlimit");
+    reply.failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
+    assert_eq!(reply.headers["x-request-id"], CEREMONY);
+    assert_eq!(reply.body["id"], CEREMONY);
+    assert!(api.calls().is_empty());
+}
+
+/// Request-ID und Felder jedes Eintrags „Anfrage“ des aktuellen Threads.
+#[derive(Clone, Default)]
+struct Entries(Arc<Mutex<Vec<(String, Fields)>>>);
+
+#[derive(Debug, Default)]
+struct Fields(BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().into(), format!("{value:?}"));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Entries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.0.get("message").is_some_and(|m| m == "Anfrage") {
+            let id = service_core::context::request_id().map(|id| id.to_string());
+            self.0
+                .lock()
+                .unwrap()
+                .push((id.unwrap_or_default(), fields));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_request_is_logged_without_a_status() {
+    let entries = Entries::default();
+    // Gibt es nur einen Empfänger, fragt tracing den Thread, der eine Meldung zuerst
+    // auslöst. Das kann ein anderer Test sein, und sie bliebe überall abgeschaltet.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(entries.clone()));
+    let request = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("X-Request-ID", CEREMONY)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let hanging = api(FakeIam {
+        hang: true,
+        ..FakeIam::default()
+    })
+    .await;
+    let sent = hanging.send(request("POST", "/api/v1/login/start"));
+    // Der Client trennt die Verbindung, während iam noch arbeitet.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), sent)
+            .await
+            .is_err()
+    );
+    assert_eq!(hanging.calls(), ["start_login"]);
+
+    let api = api(FakeIam::default()).await;
+    api.send(request("POST", "/api/v1/login/start")).await;
+    api.send(request("GEHEIM", "/api/v1/me")).await;
+    api.send(request("GET", "/geheim")).await;
+
+    let entries = entries.0.lock().unwrap();
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries.iter().all(|(id, _)| id == CEREMONY));
+    assert_eq!(entries[0].1.0["method"], "\"POST\"");
+    assert_eq!(entries[0].1.0["route"], "\"/api/v1/login/start\"");
+    assert!(!entries[0].1.0.contains_key("status"));
+    assert_eq!(entries[1].1.0["status"], "200");
+    assert_eq!(entries[2].1.0["method"], "\"andere\"");
+    assert!(!format!("{entries:?}").to_lowercase().contains("geheim"));
 }

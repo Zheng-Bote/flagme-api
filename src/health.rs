@@ -1,15 +1,21 @@
 //! `GET /health`: Zustand von api, iam mit Datenbank und webauthn.
 
+use std::time::Duration;
+
 use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde::Serialize;
+use service_core::context;
 use service_core::contracts::{ApiCode, health as names};
 use service_core::health::{Status, check};
 
 use crate::AppState;
 use crate::envelope::Envelope;
 use crate::request_id::RequestId;
+
+/// Kürzer als das Budget anderer Anfragen, damit die externe Probe schnell Antwort hat.
+const BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,11 +66,14 @@ pub async fn get_health(
     State(state): State<AppState>,
     Extension(id): Extension<RequestId>,
 ) -> Envelope<Health> {
-    let (iam, db, webauthn) = tokio::join!(
-        check(state.iam.clone(), names::OVERALL),
-        check(state.iam, names::DB),
-        check(state.webauthn, names::OVERALL),
-    );
+    let checks = async {
+        tokio::join!(
+            check(state.iam.clone(), names::OVERALL),
+            check(state.iam, names::DB),
+            check(state.webauthn, names::OVERALL),
+        )
+    };
+    let (iam, db, webauthn) = context::limit(BUDGET, checks).await;
     let health = Health::new(iam, db, webauthn);
     if health.all_healthy() {
         Envelope::new(
