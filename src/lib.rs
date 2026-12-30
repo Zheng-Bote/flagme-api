@@ -4,8 +4,10 @@ pub mod accounts;
 pub mod audit;
 pub mod auth;
 mod cookie;
+pub mod csrf;
 pub mod envelope;
 pub mod health;
+pub mod rate_limit;
 pub mod request_id;
 pub mod totp;
 
@@ -21,6 +23,7 @@ use sqlx::migrate::Migrator;
 
 use audit::Wake;
 use envelope::Envelope;
+use rate_limit::Limits;
 use request_id::RequestId;
 
 /// Name in Geheimnisdateien und Logs (AD-26).
@@ -47,11 +50,16 @@ pub struct AppState {
     pub webauthn: Channel,
     /// Nach jeder Änderung in iam, die ein Audit-Ereignis hinterlässt.
     pub audit: Wake,
+    /// Gilt für alle Router mit einer Kopie dieses Zustands zusammen.
+    pub limits: Limits,
 }
 
+/// Schichten von außen nach innen: Request-ID, `no-store`, Rate Limit, CSRF. Erst danach
+/// läuft ein Handler, und nur Handler rufen iam auf.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health::get_health))
+        .route("/api/v1/csrf", get(csrf::get_token))
         .route("/api/v1/setup/start", post(auth::start_setup))
         .route("/api/v1/setup/finish", post(auth::finish_setup))
         .route("/api/v1/login/start", post(auth::start_login))
@@ -84,6 +92,11 @@ pub fn router(state: AppState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(csrf::check))
+        .layer(middleware::from_fn_with_state(
+            state.limits.clone(),
+            rate_limit::check,
+        ))
         .layer(middleware::map_response(no_store))
         .layer(middleware::from_fn(request_id::assign))
         .with_state(state)

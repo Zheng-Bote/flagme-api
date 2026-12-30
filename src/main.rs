@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use flagme_api::audit::{Collector, Wake};
+use flagme_api::rate_limit::Limits;
 use flagme_api::{AppState, SERVICE};
 use serde::Deserialize;
 use service_core::client::channel;
@@ -41,6 +42,7 @@ async fn run() -> anyhow::Result<()> {
         iam,
         webauthn: channel(settings.webauthn_socket, SERVICE),
         audit: wake,
+        limits: Limits::default(),
     });
 
     let stop = shutdown::signal_received()?;

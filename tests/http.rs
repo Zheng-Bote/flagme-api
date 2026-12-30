@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use flagme_api::AppState;
 use flagme_api::audit::Wake;
+use flagme_api::rate_limit::Limits;
 use http_body_util::BodyExt as _;
 use service_core::client::{Channel, channel};
 use service_core::contracts::health::{DB, OVERALL};
@@ -13,6 +14,7 @@ use tokio::runtime::Runtime;
 use tokio_stream::wrappers::UnixListenerStream;
 use tower::ServiceExt as _;
 
+const CSRF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const CLIENT_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
 /// iam-Ersatz in eigener Laufzeit: Beim Beenden fallen wie bei einem echten
@@ -54,7 +56,11 @@ struct Reply {
 }
 
 async fn send(iam: &Channel, method: &str, uri: &str, ids: &[&str]) -> Reply {
-    let mut request = Request::builder().method(method).uri(uri);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Cookie", format!("__Host-flagme_csrf={CSRF}"))
+        .header("X-CSRF-Token", CSRF);
     for id in ids {
         request = request.header("X-Request-ID", *id);
     }
@@ -62,6 +68,7 @@ async fn send(iam: &Channel, method: &str, uri: &str, ids: &[&str]) -> Reply {
         iam: iam.clone(),
         webauthn: iam.clone(),
         audit: Wake::default(),
+        limits: Limits::default(),
     };
     let response = flagme_api::router(state)
         .oneshot(request.body(Body::empty()).unwrap())

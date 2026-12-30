@@ -76,9 +76,15 @@ pub(crate) enum Failure {
     ChangeNotAllowed,
     TotpCodeInvalid,
     LoginTooOld,
+    CsrfTokenInvalid,
+    RateLimited,
     Unavailable,
     Internal,
 }
+
+/// Kennzeichen an jeder Antwort `FORBIDDEN`, für das Rate Limit.
+#[derive(Clone, Copy)]
+pub(crate) struct Denied;
 
 impl Failure {
     pub(crate) fn respond(self, id: RequestId) -> Response {
@@ -156,6 +162,18 @@ impl Failure {
                 "Anmeldung zu alt",
                 "Dafür ist eine neue Anmeldung nötig.",
             ),
+            Self::CsrfTokenInvalid => (
+                StatusCode::FORBIDDEN,
+                ApiCode::CsrfTokenInvalid,
+                "Token ungültig",
+                "Das Token gegen fremde Seiten fehlt oder gilt nicht mehr.",
+            ),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                ApiCode::RateLimited,
+                "Zu viele Anfragen",
+                "Bitte warte kurz und versuche es dann erneut.",
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiCode::ServiceUnavailable,
@@ -169,7 +187,12 @@ impl Failure {
                 "Die Anfrage konnte nicht verarbeitet werden.",
             ),
         };
-        Envelope::<()>::new(id, status, code, title, detail, None).into_response()
+        let mut response =
+            Envelope::<()>::new(id, status, code, title, detail, None).into_response();
+        if self == Self::Forbidden {
+            response.extensions_mut().insert(Denied);
+        }
+        response
     }
 }
 

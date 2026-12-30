@@ -1,39 +1,55 @@
-//! Session-Cookie (AD-47). `__Host-` verlangt `Secure`, `Path=/` und kein `Domain`.
+//! Cookies für Session und CSRF-Token (AD-47). `__Host-` verlangt `Secure`, `Path=/` und
+//! kein `Domain`.
 
 use axum::http::{HeaderMap, HeaderValue, header};
 
-const NAME: &str = "__Host-flagme_session";
+const SESSION: &str = "__Host-flagme_session";
+const CSRF: &str = "__Host-flagme_csrf";
 /// 30 Tage; über das Ende entscheidet allein iam.
 const MAX_AGE_SECONDS: u32 = 30 * 24 * 60 * 60;
 
-/// Token aus dem Cookie; bei mehreren gleichnamigen gilt keines.
-pub fn session_token(headers: &HeaderMap) -> Option<&str> {
+/// Wert des Cookies; bei mehreren gleichnamigen gilt keines.
+fn value<'a>(headers: &'a HeaderMap, wanted: &str) -> Option<&'a str> {
     let mut found = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(name, _)| *name == NAME)
+        .filter(|(name, _)| *name == wanted)
         .map(|(_, token)| token);
     let token = found.next()?;
     found.next().is_none().then_some(token)
 }
 
-fn build(token: &str, max_age: u32) -> Option<HeaderValue> {
-    let text =
-        format!("{NAME}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict");
+pub fn session_token(headers: &HeaderMap) -> Option<&str> {
+    value(headers, SESSION)
+}
+
+pub fn csrf_token(headers: &HeaderMap) -> Option<&str> {
+    value(headers, CSRF)
+}
+
+/// Einzige Stelle, die Cookies baut; so trägt jedes alle drei Merkmale.
+fn build(name: &str, token: &str, max_age: Option<u32>) -> Option<HeaderValue> {
+    let age = max_age.map_or_else(String::new, |seconds| format!(" Max-Age={seconds};"));
+    let text = format!("{name}={token}; Path=/;{age} Secure; HttpOnly; SameSite=Strict");
     let mut value = HeaderValue::from_str(&text).ok()?;
     value.set_sensitive(true);
     Some(value)
 }
 
 pub fn set(token: &str) -> Option<HeaderValue> {
-    build(token, MAX_AGE_SECONDS)
+    build(SESSION, token, Some(MAX_AGE_SECONDS))
 }
 
 pub fn clear() -> Option<HeaderValue> {
-    build("", 0)
+    build(SESSION, "", Some(0))
+}
+
+/// Gilt, bis der Browser schließt; danach holt die Oberfläche ein neues.
+pub fn set_csrf(token: &str) -> Option<HeaderValue> {
+    build(CSRF, token, None)
 }
 
 #[cfg(test)]
