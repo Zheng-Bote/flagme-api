@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use service_core::client::Channel;
 use service_core::context;
-use service_core::contracts::Permission;
 use service_core::contracts::iam::v1::audit_service_client::AuditServiceClient;
 use service_core::contracts::iam::v1::{
     AckEventsRequest, AuditEvent, AuditEventKind, ListEventsRequest,
 };
+use service_core::contracts::{AccountStatus, Permission, Role};
 use service_core::db::{self, BeginError, DbError};
 use sqlx::PgPool;
 use tokio::sync::Notify;
@@ -79,6 +79,71 @@ const fn stored(kind: AuditEventKind) -> Option<&'static str> {
         AuditEventKind::SignedIn => Some("signed_in"),
         AuditEventKind::SignedOut => Some("signed_out"),
         AuditEventKind::ActionDenied => Some("action_denied"),
+        AuditEventKind::AccountCreated => Some("account_created"),
+        AuditEventKind::SetupLinkIssued => Some("setup_link_issued"),
+        AuditEventKind::RoleChanged => Some("role_changed"),
+        AuditEventKind::StatusChanged => Some("status_changed"),
+        AuditEventKind::GroupCreated => Some("group_created"),
+        AuditEventKind::GroupMemberAdded => Some("group_member_added"),
+        AuditEventKind::GroupMemberRemoved => Some("group_member_removed"),
+    }
+}
+
+/// Was ein Ereignis über Art, Konto, Anfrage und Zeit hinaus nennt.
+#[derive(Debug, Default, PartialEq)]
+struct Details {
+    permission: Option<&'static str>,
+    target: Option<Uuid>,
+    group: Option<Uuid>,
+    new_value: Option<&'static str>,
+}
+
+impl Details {
+    /// `None`, wenn für die Art etwas fehlt, unbekannt ist oder nicht dazugehört: Sonst
+    /// wiese die Datenbank alle Einträge der Antwort ab.
+    fn of(event: &AuditEvent) -> Option<Self> {
+        let id = |id: &Option<String>| Uuid::parse_str(id.as_deref()?).ok();
+        let role = || Some(Role::from_name(event.new_value.as_deref()?)?.as_str());
+        let (target, group) = (&event.target_account_id, &event.group_id);
+        let details = match event.kind() {
+            AuditEventKind::ActionDenied => Self {
+                permission: Some(Permission::from_name(event.permission.as_deref()?)?.as_str()),
+                ..Self::default()
+            },
+            AuditEventKind::AccountCreated | AuditEventKind::RoleChanged => Self {
+                target: Some(id(target)?),
+                new_value: Some(role()?),
+                ..Self::default()
+            },
+            AuditEventKind::StatusChanged => Self {
+                target: Some(id(target)?),
+                new_value: Some(AccountStatus::from_name(event.new_value.as_deref()?)?.as_str()),
+                ..Self::default()
+            },
+            AuditEventKind::SetupLinkIssued => Self {
+                target: Some(id(target)?),
+                ..Self::default()
+            },
+            AuditEventKind::GroupCreated => Self {
+                group: Some(id(group)?),
+                ..Self::default()
+            },
+            AuditEventKind::GroupMemberAdded | AuditEventKind::GroupMemberRemoved => Self {
+                target: Some(id(target)?),
+                group: Some(id(group)?),
+                ..Self::default()
+            },
+            AuditEventKind::Unspecified
+            | AuditEventKind::Bootstrap
+            | AuditEventKind::PasskeyRegistered
+            | AuditEventKind::SignedIn
+            | AuditEventKind::SignedOut => Self::default(),
+        };
+        let complete = details.permission.is_some() == event.permission.is_some()
+            && details.target.is_some() == target.is_some()
+            && details.group.is_some() == group.is_some()
+            && details.new_value.is_some() == event.new_value.is_some();
+        complete.then_some(details)
     }
 }
 
@@ -91,6 +156,9 @@ struct Rows {
     requests: Vec<Option<Uuid>>,
     micros: Vec<i64>,
     permissions: Vec<Option<&'static str>>,
+    targets: Vec<Option<Uuid>>,
+    groups: Vec<Option<Uuid>>,
+    new_values: Vec<Option<&'static str>>,
 }
 
 impl Rows {
@@ -104,21 +172,16 @@ impl Rows {
             Some(id) => Some(Uuid::parse_str(id).ok()?),
             None => None,
         };
-        // Genau eine Ablehnung nennt eine Berechtigung. Passt das nicht oder ist sie
-        // unbekannt, wiese die Datenbank sonst alle Einträge der Antwort ab.
-        let permission = match (event.kind(), &event.permission) {
-            (AuditEventKind::ActionDenied, Some(name)) => {
-                Some(Permission::from_name(name)?.as_str())
-            }
-            (AuditEventKind::ActionDenied, None) | (_, Some(_)) => return None,
-            (_, None) => None,
-        };
+        let details = Details::of(event)?;
         self.ids.push(id);
         self.kinds.push(kind);
         self.accounts.push(account);
         self.requests.push(request);
         self.micros.push(event.occurred_at_micros);
-        self.permissions.push(permission);
+        self.permissions.push(details.permission);
+        self.targets.push(details.target);
+        self.groups.push(details.group);
+        self.new_values.push(details.new_value);
         Some(())
     }
 }
@@ -143,12 +206,15 @@ impl Collector {
         let mut tx = db::begin(&self.pool).await?;
         // Ohne Angabe der Spalte: Die verlangte ein Leserecht, das die Rolle nicht hat.
         sqlx::query(
-            "INSERT INTO audit.events (id, kind, account_id, request_id, occurred_at, permission)
+            "INSERT INTO audit.events (id, kind, account_id, request_id, occurred_at, permission,
+                                       target_account_id, group_id, new_value)
              SELECT id, kind, account_id, request_id,
-                    timestamptz 'epoch' + micros * interval '1 microsecond', permission
+                    timestamptz 'epoch' + micros * interval '1 microsecond', permission,
+                    target_account_id, group_id, new_value
              FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::bigint[],
-                         $6::text[])
-                  AS e (id, kind, account_id, request_id, micros, permission)
+                         $6::text[], $7::uuid[], $8::uuid[], $9::text[])
+                  AS e (id, kind, account_id, request_id, micros, permission,
+                        target_account_id, group_id, new_value)
              ON CONFLICT DO NOTHING",
         )
         .bind(&rows.ids)
@@ -157,6 +223,9 @@ impl Collector {
         .bind(&rows.requests)
         .bind(&rows.micros)
         .bind(&rows.permissions)
+        .bind(&rows.targets)
+        .bind(&rows.groups)
+        .bind(&rows.new_values)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -228,7 +297,7 @@ mod tests {
             account_id: Uuid::from_u128(2).to_string(),
             request_id: Some(Uuid::from_u128(3).to_string()),
             occurred_at_micros: 4,
-            permission: None,
+            ..AuditEvent::default()
         }
     }
 
@@ -287,6 +356,88 @@ mod tests {
         assert_eq!(rows.permissions, [None, None, Some("user.read")]);
         let lengths = [rows.ids.len(), rows.kinds.len(), rows.accounts.len()];
         assert_eq!((lengths, rows.micros.len()), ([3; 3], 3));
+    }
+
+    /// Je Art genau die Angaben, die der Vertrag nennt.
+    #[test]
+    fn account_events_name_exactly_what_belongs_to_them() {
+        use AuditEventKind::{
+            AccountCreated, GroupCreated, GroupMemberAdded, GroupMemberRemoved, RoleChanged,
+            SetupLinkIssued, StatusChanged,
+        };
+        let (target, group) = (Uuid::from_u128(5), Uuid::from_u128(6));
+        for (kind, with_target, with_group, value) in [
+            (AccountCreated, true, false, Some("editor")),
+            (SetupLinkIssued, true, false, None),
+            (RoleChanged, true, false, Some("viewer")),
+            (StatusChanged, true, false, Some("locked")),
+            (GroupCreated, false, true, None),
+            (GroupMemberAdded, true, true, None),
+            (GroupMemberRemoved, true, true, None),
+        ] {
+            let valid = AuditEvent {
+                kind: kind.into(),
+                target_account_id: with_target.then(|| target.to_string()),
+                group_id: with_group.then(|| group.to_string()),
+                new_value: value.map(Into::into),
+                ..event()
+            };
+            let expected = Details {
+                permission: None,
+                target: with_target.then_some(target),
+                group: with_group.then_some(group),
+                new_value: value,
+            };
+            assert_eq!(Details::of(&valid), Some(expected), "{kind:?}");
+
+            // Jede Angabe einmal weggelassen oder zu viel, dann unlesbar.
+            let flip = |field: &Option<String>, other: &str| match field {
+                Some(_) => None,
+                None => Some(other.to_owned()),
+            };
+            for broken in [
+                AuditEvent {
+                    target_account_id: flip(&valid.target_account_id, &target.to_string()),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    group_id: flip(&valid.group_id, &group.to_string()),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    new_value: flip(&valid.new_value, "viewer"),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    permission: Some("user.manage".into()),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    target_account_id: Some("x".into()),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    group_id: Some("x".into()),
+                    ..valid.clone()
+                },
+                AuditEvent {
+                    new_value: Some("Eva".into()),
+                    ..valid.clone()
+                },
+            ] {
+                assert_eq!(Details::of(&broken), None, "{broken:?}");
+            }
+        }
+        // Rolle und Status sind nicht austauschbar.
+        for (kind, value) in [(RoleChanged, "locked"), (StatusChanged, "viewer")] {
+            let mixed = AuditEvent {
+                kind: kind.into(),
+                target_account_id: Some(target.to_string()),
+                new_value: Some(value.into()),
+                ..event()
+            };
+            assert_eq!(Details::of(&mixed), None);
+        }
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ use service_core::contracts::iam::v1::{
     ListEventsResponse,
 };
 use service_core::db::{self, DbError};
-use sqlx::{Executor as _, PgConnection, PgPool};
+use sqlx::{Executor as _, PgConnection, PgPool, Row as _};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
@@ -107,6 +107,11 @@ async fn world() -> World {
 }
 
 fn event(kind: AuditEventKind, request: Option<Uuid>) -> AuditEvent {
+    use AuditEventKind::{
+        AccountCreated, GroupCreated, GroupMemberAdded, GroupMemberRemoved, RoleChanged,
+        SetupLinkIssued, StatusChanged,
+    };
+    let id = || Some(Uuid::now_v7().to_string());
     AuditEvent {
         id: Uuid::now_v7().to_string(),
         kind: kind.into(),
@@ -114,6 +119,20 @@ fn event(kind: AuditEventKind, request: Option<Uuid>) -> AuditEvent {
         request_id: request.map(|id| id.to_string()),
         occurred_at_micros: 1_798_549_200_123_456,
         permission: (kind == AuditEventKind::ActionDenied).then(|| "user.read".into()),
+        target_account_id: match kind {
+            AccountCreated | SetupLinkIssued | RoleChanged | StatusChanged | GroupMemberAdded
+            | GroupMemberRemoved => id(),
+            _ => None,
+        },
+        group_id: match kind {
+            GroupCreated | GroupMemberAdded | GroupMemberRemoved => id(),
+            _ => None,
+        },
+        new_value: match kind {
+            AccountCreated | RoleChanged => Some("editor".into()),
+            StatusChanged => Some("locked".into()),
+            _ => None,
+        },
     }
 }
 
@@ -158,7 +177,7 @@ async fn a_fresh_schema_is_empty() {
     let checked = db::check_schema(&w.app, SCHEMA, MIN_SCHEMA_VERSION).await;
     assert_eq!(checked, Ok(()));
     assert_eq!(w.stored().await, 0);
-    // Nichts außer ID, Art, Konto, Request-ID, Zeit und Berechtigung (AD-44).
+    // Nur IDs, Art, Zeit und Codes, keine Namen (AD-44).
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name::text FROM information_schema.columns
          WHERE table_schema = 'audit' AND table_name = 'events' ORDER BY ordinal_position",
@@ -174,7 +193,10 @@ async fn a_fresh_schema_is_empty() {
             "account_id",
             "request_id",
             "occurred_at",
-            "permission"
+            "permission",
+            "target_account_id",
+            "group_id",
+            "new_value"
         ]
     );
 }
@@ -182,7 +204,10 @@ async fn a_fresh_schema_is_empty() {
 #[tokio::test]
 #[ignore = "braucht flagme_test"]
 async fn events_are_stored_unchanged_and_acknowledged() {
-    type Row = (String, String, String, Option<String>, i64, Option<String>);
+    type Row = (
+        (String, String, String, Option<String>, i64),
+        [Option<String>; 4],
+    );
     let mut w = world().await;
     let request = Uuid::now_v7();
     let sent = [
@@ -195,29 +220,74 @@ async fn events_are_stored_unchanged_and_acknowledged() {
         (AuditEventKind::SignedIn, "signed_in", Some(request)),
         (AuditEventKind::SignedOut, "signed_out", Some(request)),
         (AuditEventKind::ActionDenied, "action_denied", Some(request)),
+        (
+            AuditEventKind::AccountCreated,
+            "account_created",
+            Some(request),
+        ),
+        (
+            AuditEventKind::SetupLinkIssued,
+            "setup_link_issued",
+            Some(request),
+        ),
+        (AuditEventKind::RoleChanged, "role_changed", Some(request)),
+        (
+            AuditEventKind::StatusChanged,
+            "status_changed",
+            Some(request),
+        ),
+        (AuditEventKind::GroupCreated, "group_created", Some(request)),
+        (
+            AuditEventKind::GroupMemberAdded,
+            "group_member_added",
+            Some(request),
+        ),
+        (
+            AuditEventKind::GroupMemberRemoved,
+            "group_member_removed",
+            Some(request),
+        ),
     ];
     let mut expected: Vec<Row> = Vec::new();
     for (kind, stored, request) in sent {
         let event = event(kind, request);
         expected.push((
-            event.id.clone(),
-            stored.into(),
-            event.account_id.clone(),
-            event.request_id.clone(),
-            event.occurred_at_micros,
-            (kind == AuditEventKind::ActionDenied).then(|| "user.read".into()),
+            (
+                event.id.clone(),
+                stored.into(),
+                event.account_id.clone(),
+                event.request_id.clone(),
+                event.occurred_at_micros,
+            ),
+            [
+                event.permission.clone(),
+                event.target_account_id.clone(),
+                event.group_id.clone(),
+                event.new_value.clone(),
+            ],
         ));
         w.happened(event);
     }
     assert!(!w.collect().await.unwrap());
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows = sqlx::query(
         "SELECT id::text, kind, account_id::text, request_id::text,
-                (extract(epoch FROM occurred_at) * 1000000)::bigint, permission
+                (extract(epoch FROM occurred_at) * 1000000)::bigint,
+                ARRAY[permission, target_account_id::text, group_id::text, new_value]
          FROM audit.events ORDER BY id",
     )
     .fetch_all(&mut w.owner)
     .await
     .unwrap();
+    let rows: Vec<Row> = rows
+        .iter()
+        .map(|row| {
+            let details: Vec<Option<String>> = row.get(5);
+            (
+                (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)),
+                details.try_into().unwrap(),
+            )
+        })
+        .collect();
     assert_eq!(rows, expected);
     assert_eq!(w.waiting(), 0);
 }

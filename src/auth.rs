@@ -48,6 +48,8 @@ struct Ceremony {
 #[serde(rename_all = "camelCase")]
 struct Me {
     user_id: String,
+    /// Nur zum Ausblenden in der Oberfläche; geprüft wird beim Datenbesitzer (AD-10).
+    permissions: Vec<String>,
 }
 
 /// Fehler nach außen. Jede Variante hat genau eine Antwort, damit nichts über
@@ -60,6 +62,10 @@ pub(crate) enum Failure {
     LoginFailed,
     Unauthenticated,
     Forbidden,
+    NotFound,
+    UserNameTaken,
+    GroupNameTaken,
+    ChangeNotAllowed,
     Unavailable,
     Internal,
 }
@@ -71,7 +77,7 @@ impl Failure {
                 StatusCode::BAD_REQUEST,
                 ApiCode::InvalidRequest,
                 "Anfrage ungültig",
-                "Die Anfrage ist nicht lesbar.",
+                "Die Anfrage ist nicht lesbar oder enthält ungültige Werte.",
             ),
             Self::LinkInvalid => (
                 StatusCode::GONE,
@@ -102,6 +108,31 @@ impl Failure {
                 ApiCode::Forbidden,
                 "Nicht erlaubt",
                 "Dafür fehlt die Berechtigung.",
+            ),
+            // Auch für eine unlesbare ID: Mehr als „gibt es nicht“ erfährt niemand (AD-29).
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                ApiCode::NotFound,
+                "Nicht gefunden",
+                "Dieses Konto gibt es nicht.",
+            ),
+            Self::UserNameTaken => (
+                StatusCode::CONFLICT,
+                ApiCode::UserNameTaken,
+                "Benutzername vergeben",
+                "Ein Konto mit diesem Benutzernamen gibt es schon.",
+            ),
+            Self::GroupNameTaken => (
+                StatusCode::CONFLICT,
+                ApiCode::GroupNameTaken,
+                "Gruppenname vergeben",
+                "Eine Gruppe mit diesem Namen gibt es schon.",
+            ),
+            Self::ChangeNotAllowed => (
+                StatusCode::CONFLICT,
+                ApiCode::ChangeNotAllowed,
+                "Änderung nicht erlaubt",
+                "Diese Änderung ist für dieses Konto nicht erlaubt.",
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -143,6 +174,11 @@ pub(crate) fn failure(status: &tonic::Status) -> Failure {
         Some(ApiCode::LoginFailed) => Failure::LoginFailed,
         Some(ApiCode::Unauthenticated) => Failure::Unauthenticated,
         Some(ApiCode::Forbidden) => Failure::Forbidden,
+        Some(ApiCode::InvalidRequest) => Failure::InvalidRequest,
+        Some(ApiCode::NotFound) => Failure::NotFound,
+        Some(ApiCode::UserNameTaken) => Failure::UserNameTaken,
+        Some(ApiCode::GroupNameTaken) => Failure::GroupNameTaken,
+        Some(ApiCode::ChangeNotAllowed) => Failure::ChangeNotAllowed,
         _ => {
             tracing::error!(?code, "iam nennt einen unbekannten Grund");
             Failure::Internal
@@ -184,6 +220,7 @@ fn me(principal: Option<Principal>) -> Option<Me> {
     match principal?.kind? {
         Kind::User(user) => Some(Me {
             user_id: user.user_id,
+            permissions: user.permissions,
         }),
         Kind::Anonymous(_) => None,
     }

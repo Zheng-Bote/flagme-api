@@ -11,7 +11,7 @@ pub mod request_id;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Router, middleware};
 use service_core::client::Channel;
 use service_core::contracts::ApiCode;
@@ -34,7 +34,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 2;
+pub const MIN_SCHEMA_VERSION: i64 = 3;
 
 /// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -57,7 +57,22 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login/finish", post(auth::finish_login))
         .route("/api/v1/logout", post(auth::logout))
         .route("/api/v1/me", get(auth::get_me))
-        .route("/api/v1/accounts", get(accounts::list_accounts))
+        .route(
+            "/api/v1/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}",
+            patch(accounts::update_account),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/setup-link",
+            post(accounts::create_setup_link),
+        )
+        .route(
+            "/api/v1/groups",
+            get(accounts::list_groups).post(accounts::create_group),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
