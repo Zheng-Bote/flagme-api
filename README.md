@@ -2,7 +2,7 @@
 
 Teil von [FlagMe - The Geo Gallery](https://github.com/Zheng-Bote/flag-me_gallery).
 
-Öffentliche HTTP-Schnittstelle. Health, Passkey-Einrichtung, Anmeldung, Abmeldung, das angemeldete Konto sowie Konten und Gruppen auflisten und ändern; der Vertrag steht in `contracts/openapi/api.yaml` im Haupt-Repo.
+Öffentliche HTTP-Schnittstelle. Health, Einrichtung von Passkey und TOTP, Anmeldung mit beiden, Abmeldung, das angemeldete Konto sowie Konten und Gruppen auflisten und ändern; der Vertrag steht in `contracts/openapi/api.yaml` im Haupt-Repo.
 
 - `flagme-api <einstellungen.json>` ist der Service. Er führt nie Migrationen aus.
 - `flagme-api-migrate <einstellungen.json>` legt als eigener Schritt mit der Rolle `api_owner` das Schema `audit` an.
@@ -11,7 +11,7 @@ Die api lauscht auf einem Unix-Socket, unter macOS zusätzlich auf `127.0.0.1` f
 
 Jede Anfrage hat 5 Sekunden, `/health` 2 Sekunden. Restzeit und `X-Request-ID` gehen an alle Services weiter; ist die Zeit abgelaufen, antwortet die api mit 503. Ablehnungen von iam übersetzt sie nach dem Grund in `ErrorInfo`, die Zuordnung steht in der Crate `flagme-contracts`.
 
-Berechtigungen prüft die api nicht. Sie löst bei jeder Anfrage die Session zu einem `Principal` auf und reicht ihn weiter; ob er reicht, entscheidet der Service, dem die Daten gehören. Fehlt die Berechtigung, antwortet die api mit 403 `FORBIDDEN`. `/api/v1/me` nennt die Berechtigungen nur, damit die Oberfläche Unerlaubtes ausblenden kann. Weist iam dagegen die api selbst als Aufrufer ab, bleibt es bei 503.
+Berechtigungen prüft die api nicht. Sie löst bei jeder Anfrage die Session zu einem `Principal` auf und reicht ihn weiter; ob er reicht, entscheidet der Service, dem die Daten gehören. Fehlt die Berechtigung, antwortet die api mit 403 `FORBIDDEN`. `/api/v1/me` nennt die Berechtigungen nur, damit die Oberfläche Unerlaubtes ausblenden kann. `hasTotp` sagt ihr, ob sie das Einrichten von TOTP anbieten soll. Weist iam dagegen die api selbst als Aufrufer ab, bleibt es bei 503.
 
 ## Audit-Log
 

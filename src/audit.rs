@@ -86,6 +86,7 @@ const fn stored(kind: AuditEventKind) -> Option<&'static str> {
         AuditEventKind::GroupCreated => Some("group_created"),
         AuditEventKind::GroupMemberAdded => Some("group_member_added"),
         AuditEventKind::GroupMemberRemoved => Some("group_member_removed"),
+        AuditEventKind::TotpRegistered => Some("totp_registered"),
     }
 }
 
@@ -137,7 +138,8 @@ impl Details {
             | AuditEventKind::Bootstrap
             | AuditEventKind::PasskeyRegistered
             | AuditEventKind::SignedIn
-            | AuditEventKind::SignedOut => Self::default(),
+            | AuditEventKind::SignedOut
+            | AuditEventKind::TotpRegistered => Self::default(),
         };
         let complete = details.permission.is_some() == event.permission.is_some()
             && details.target.is_some() == target.is_some()
