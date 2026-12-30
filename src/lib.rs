@@ -7,6 +7,7 @@ mod cookie;
 pub mod envelope;
 pub mod health;
 pub mod request_id;
+pub mod totp;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -34,7 +35,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 3;
+pub const MIN_SCHEMA_VERSION: i64 = 4;
 
 /// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -55,8 +56,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/setup/finish", post(auth::finish_setup))
         .route("/api/v1/login/start", post(auth::start_login))
         .route("/api/v1/login/finish", post(auth::finish_login))
+        .route("/api/v1/login/totp", post(totp::login))
         .route("/api/v1/logout", post(auth::logout))
         .route("/api/v1/me", get(auth::get_me))
+        .route("/api/v1/totp/start", post(totp::start))
+        .route("/api/v1/totp/finish", post(totp::finish))
         .route(
             "/api/v1/accounts",
             get(accounts::list_accounts).post(accounts::create_account),

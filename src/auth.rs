@@ -50,6 +50,14 @@ struct Me {
     user_id: String,
     /// Nur zum Ausblenden in der Oberfläche; geprüft wird beim Datenbesitzer (AD-10).
     permissions: Vec<String>,
+    has_totp: bool,
+}
+
+/// Eine neue Session, wie iam sie nach Einrichtung oder Anmeldung nennt.
+pub(crate) struct Session {
+    pub(crate) token: String,
+    pub(crate) principal: Option<Principal>,
+    pub(crate) has_totp: bool,
 }
 
 /// Fehler nach außen. Jede Variante hat genau eine Antwort, damit nichts über
@@ -66,6 +74,8 @@ pub(crate) enum Failure {
     UserNameTaken,
     GroupNameTaken,
     ChangeNotAllowed,
+    TotpCodeInvalid,
+    LoginTooOld,
     Unavailable,
     Internal,
 }
@@ -134,6 +144,18 @@ impl Failure {
                 "Änderung nicht erlaubt",
                 "Diese Änderung ist für dieses Konto nicht erlaubt.",
             ),
+            Self::TotpCodeInvalid => (
+                StatusCode::BAD_REQUEST,
+                ApiCode::TotpCodeInvalid,
+                "Code falsch",
+                "Der Code stimmt nicht. TOTP ist noch nicht eingerichtet.",
+            ),
+            Self::LoginTooOld => (
+                StatusCode::FORBIDDEN,
+                ApiCode::LoginTooOld,
+                "Anmeldung zu alt",
+                "Dafür ist eine neue Anmeldung nötig.",
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiCode::ServiceUnavailable,
@@ -179,6 +201,8 @@ pub(crate) fn failure(status: &tonic::Status) -> Failure {
         Some(ApiCode::UserNameTaken) => Failure::UserNameTaken,
         Some(ApiCode::GroupNameTaken) => Failure::GroupNameTaken,
         Some(ApiCode::ChangeNotAllowed) => Failure::ChangeNotAllowed,
+        Some(ApiCode::TotpCodeInvalid) => Failure::TotpCodeInvalid,
+        Some(ApiCode::LoginTooOld) => Failure::LoginTooOld,
         _ => {
             tracing::error!(?code, "iam nennt einen unbekannten Grund");
             Failure::Internal
@@ -186,11 +210,11 @@ pub(crate) fn failure(status: &tonic::Status) -> Failure {
     }
 }
 
-fn client(iam: Channel) -> AuthServiceClient<Channel> {
+pub(crate) fn client(iam: Channel) -> AuthServiceClient<Channel> {
     AuthServiceClient::new(iam)
 }
 
-fn respond<T: Serialize>(
+pub(crate) fn respond<T: Serialize>(
     id: RequestId,
     title: &'static str,
     detail: &'static str,
@@ -201,6 +225,11 @@ fn respond<T: Serialize>(
             .into_response(),
         Err(failure) => failure.respond(id),
     }
+}
+
+/// Erfolg ohne Daten.
+pub(crate) fn respond_empty(id: RequestId, title: &'static str, detail: &'static str) -> Response {
+    Envelope::<()>::new(id, StatusCode::OK, ApiCode::Ok, title, detail, None).into_response()
 }
 
 fn with_cookie(mut response: Response, value: HeaderValue) -> Response {
@@ -216,19 +245,26 @@ fn ceremony(ceremony_id: String, options_json: &str) -> Result<Ceremony, Failure
     })
 }
 
-fn me(principal: Option<Principal>) -> Option<Me> {
+fn me(principal: Option<Principal>, has_totp: bool) -> Option<Me> {
     match principal?.kind? {
         Kind::User(user) => Some(Me {
             user_id: user.user_id,
             permissions: user.permissions,
+            has_totp,
         }),
         Kind::Anonymous(_) => None,
     }
 }
 
-/// Löst die Session bei jedem Request neu über iam auf (AD-8). Der Principal gehört immer
-/// zu einem Konto; ohne gültige Session gibt es keinen.
+/// Der Principal der Session, siehe [`resolve_session`].
 pub(crate) async fn resolve(iam: Channel, headers: &HeaderMap) -> Result<Principal, Failure> {
+    let (principal, _) = resolve_session(iam, headers).await?;
+    Ok(principal)
+}
+
+/// Löst die Session bei jedem Request neu über iam auf (AD-8). Der Principal gehört immer
+/// zu einem Konto; ohne gültige Session gibt es keinen. Daneben: Hat das Konto TOTP?
+async fn resolve_session(iam: Channel, headers: &HeaderMap) -> Result<(Principal, bool), Failure> {
     let token = cookie::session_token(headers).ok_or(Failure::Unauthenticated)?;
     let resolved = client(iam)
         .resolve_session(ResolveSessionRequest {
@@ -237,25 +273,29 @@ pub(crate) async fn resolve(iam: Channel, headers: &HeaderMap) -> Result<Princip
         .await
         .map_err(|s| failure(&s))?
         .into_inner();
-    resolved
+    let principal = resolved
         .principal
         .filter(|p| matches!(p.kind, Some(Kind::User(_))))
-        .ok_or(Failure::Unauthenticated)
+        .ok_or(Failure::Unauthenticated)?;
+    Ok((principal, resolved.has_totp))
 }
 
 /// Antwort nach Einrichtung oder Anmeldung, bei Erfolg mit Cookie.
-fn signed_in(
+pub(crate) fn signed_in(
     id: RequestId,
     title: &'static str,
-    session: Result<(String, Option<Principal>), Failure>,
+    session: Result<Session, Failure>,
     audit: &Wake,
 ) -> Response {
-    let (token, principal) = match session {
+    let session = match session {
         Ok(session) => session,
         Err(failure) => return failure.respond(id),
     };
     audit.now();
-    let (Some(me), Some(value)) = (me(principal), cookie::set(&token)) else {
+    let (Some(me), Some(value)) = (
+        me(session.principal, session.has_totp),
+        cookie::set(&session.token),
+    ) else {
         return Failure::Internal.respond(id);
     };
     with_cookie(respond(id, title, "Du bist angemeldet.", Ok(me)), value)
@@ -300,7 +340,11 @@ pub async fn finish_setup(
         })
         .await
         .map(tonic::Response::into_inner)
-        .map(|r| (r.session_token, r.principal))
+        .map(|r| Session {
+            token: r.session_token,
+            principal: r.principal,
+            has_totp: r.has_totp,
+        })
         .map_err(|s| failure(&s));
     signed_in(id, "Passkey eingerichtet", session, &state.audit)
 }
@@ -338,7 +382,11 @@ pub async fn finish_login(
         })
         .await
         .map(tonic::Response::into_inner)
-        .map(|r| (r.session_token, r.principal))
+        .map(|r| Session {
+            token: r.session_token,
+            principal: r.principal,
+            has_totp: r.has_totp,
+        })
         .map_err(|s| failure(&s));
     signed_in(id, "Angemeldet", session, &state.audit)
 }
@@ -363,15 +411,10 @@ pub async fn logout(
     let Some(value) = cookie::clear() else {
         return Failure::Internal.respond(id);
     };
-    let response = Envelope::<()>::new(
-        id,
-        StatusCode::OK,
-        ApiCode::Ok,
-        "Abgemeldet",
-        "Du bist abgemeldet.",
-        None,
-    );
-    with_cookie(response.into_response(), value)
+    with_cookie(
+        respond_empty(id, "Abgemeldet", "Du bist abgemeldet."),
+        value,
+    )
 }
 
 pub async fn get_me(
@@ -379,8 +422,10 @@ pub async fn get_me(
     Extension(id): Extension<RequestId>,
     headers: HeaderMap,
 ) -> Response {
-    let me = resolve(state.iam, &headers)
+    let me = resolve_session(state.iam, &headers)
         .await
-        .and_then(|principal| me(Some(principal)).ok_or(Failure::Unauthenticated));
+        .and_then(|(principal, has_totp)| {
+            me(Some(principal), has_totp).ok_or(Failure::Unauthenticated)
+        });
     respond(id, "Angemeldet", "Du bist angemeldet.", me)
 }

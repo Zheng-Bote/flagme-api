@@ -22,10 +22,12 @@ use service_core::contracts::iam::v1::auth_service_server::{AuthService, AuthSer
 use service_core::contracts::iam::v1::{
     Account, CreateAccountRequest, CreateAccountResponse, CreateGroupRequest, CreateGroupResponse,
     CreateSetupLinkRequest, CreateSetupLinkResponse, FinishLoginRequest, FinishLoginResponse,
-    FinishSetupRequest, FinishSetupResponse, Group, ListAccountsRequest, ListAccountsResponse,
-    ListGroupsRequest, ListGroupsResponse, LogoutRequest, LogoutResponse, ResolveSessionRequest,
-    ResolveSessionResponse, SetupLink, StartLoginRequest, StartLoginResponse, StartSetupRequest,
-    StartSetupResponse, UpdateAccountRequest, UpdateAccountResponse,
+    FinishSetupRequest, FinishSetupResponse, FinishTotpSetupRequest, FinishTotpSetupResponse,
+    Group, ListAccountsRequest, ListAccountsResponse, ListGroupsRequest, ListGroupsResponse,
+    LoginWithTotpRequest, LoginWithTotpResponse, LogoutRequest, LogoutResponse,
+    ResolveSessionRequest, ResolveSessionResponse, SetupLink, StartLoginRequest,
+    StartLoginResponse, StartSetupRequest, StartSetupResponse, StartTotpSetupRequest,
+    StartTotpSetupResponse, UpdateAccountRequest, UpdateAccountResponse,
 };
 use service_core::health::{Serving, health_reporter};
 use service_core::rejection;
@@ -39,6 +41,7 @@ const USER: &str = "0198c0de-0000-7000-8000-000000000001";
 const CEREMONY: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const SESSION: &str = "sitzung-1";
 const ANONYMOUS: &str = "anonym";
+const TOTP_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const ACCOUNTS: &str = "/api/v1/accounts";
 const GROUPS: &str = "/api/v1/groups";
 const COOKIE: &str = "__Host-flagme_session=sitzung-1";
@@ -109,6 +112,7 @@ impl AuthService for FakeIam {
         Ok(Response::new(FinishSetupResponse {
             session_token: SESSION.into(),
             principal: Some(Principal { kind: Some(user()) }),
+            has_totp: true,
         }))
     }
     async fn start_login(
@@ -134,6 +138,7 @@ impl AuthService for FakeIam {
         Ok(Response::new(FinishLoginResponse {
             session_token: SESSION.into(),
             principal: Some(Principal { kind: Some(user()) }),
+            has_totp: true,
         }))
     }
     async fn resolve_session(
@@ -155,6 +160,7 @@ impl AuthService for FakeIam {
         };
         Ok(Response::new(ResolveSessionResponse {
             principal: Some(Principal { kind: Some(kind) }),
+            has_totp: true,
         }))
     }
     async fn logout(
@@ -164,6 +170,39 @@ impl AuthService for FakeIam {
         self.called(format!("logout {}", r.into_inner().session_token))
             .await?;
         Ok(Response::new(LogoutResponse {}))
+    }
+    async fn start_totp_setup(
+        &self,
+        r: tonic::Request<StartTotpSetupRequest>,
+    ) -> Result<Response<StartTotpSetupResponse>, Status> {
+        self.called(format!("start_totp {}", r.into_inner().session_token))
+            .await?;
+        Ok(Response::new(StartTotpSetupResponse {
+            secret: TOTP_SECRET.into(),
+            qr_rows: vec!["10".into(), "01".into()],
+        }))
+    }
+    async fn finish_totp_setup(
+        &self,
+        r: tonic::Request<FinishTotpSetupRequest>,
+    ) -> Result<Response<FinishTotpSetupResponse>, Status> {
+        let r = r.into_inner();
+        self.called(format!("finish_totp {} {}", r.session_token, r.code))
+            .await?;
+        Ok(Response::new(FinishTotpSetupResponse {}))
+    }
+    async fn login_with_totp(
+        &self,
+        r: tonic::Request<LoginWithTotpRequest>,
+    ) -> Result<Response<LoginWithTotpResponse>, Status> {
+        let r = r.into_inner();
+        self.called(format!("login_with_totp {} {}", r.user_name, r.code))
+            .await?;
+        Ok(Response::new(LoginWithTotpResponse {
+            session_token: SESSION.into(),
+            principal: Some(Principal { kind: Some(user()) }),
+            has_totp: true,
+        }))
     }
 }
 
@@ -413,6 +452,14 @@ impl Api {
     }
 }
 
+const TOTP_LOGIN: &str = "/api/v1/login/totp";
+const TOTP_START: &str = "/api/v1/totp/start";
+const TOTP_FINISH: &str = "/api/v1/totp/finish";
+
+fn totp_login() -> Value {
+    json!({"userName": "eva", "code": "123456"})
+}
+
 fn finish_body() -> Value {
     json!({"ceremonyId": CEREMONY, "credential": {"rawId": "AQ"}})
 }
@@ -435,7 +482,7 @@ async fn setup_and_login_set_the_session_cookie() {
         assert_eq!(finish.status, StatusCode::OK);
         assert_eq!(
             finish.body["data"],
-            json!({"userId": USER, "permissions": ["user.read"]})
+            json!({"userId": USER, "permissions": ["user.read"], "hasTotp": true})
         );
         assert!(!finish.body.to_string().contains(SESSION));
         assert_eq!(
@@ -475,6 +522,14 @@ async fn rejections_have_one_answer_per_step() {
             Code::InvalidArgument,
             "/api/v1/login/finish",
             finish_body(),
+            StatusCode::UNAUTHORIZED,
+            "LOGIN_FAILED",
+        ),
+        (
+            ErrorReason::LoginRejected,
+            Code::InvalidArgument,
+            TOTP_LOGIN,
+            totp_login(),
             StatusCode::UNAUTHORIZED,
             "LOGIN_FAILED",
         ),
@@ -534,6 +589,7 @@ async fn outages_are_503_everywhere() {
             ("/api/v1/setup/finish", finish_body()),
             ("/api/v1/login/start", json!({})),
             ("/api/v1/login/finish", finish_body()),
+            (TOTP_LOGIN, totp_login()),
         ] {
             api.post(path, &body)
                 .await
@@ -568,18 +624,30 @@ async fn unreadable_requests_never_reach_iam() {
             "/api/v1/login/finish",
             json!({"ceremonyId": CEREMONY, "credential": "x"}),
         ),
+        (TOTP_LOGIN, json!({"userName": "eva"})),
+        (TOTP_LOGIN, json!({"userName": "eva", "code": 123_456})),
+        (TOTP_START, json!({"mehr": 1})),
+        (TOTP_FINISH, json!({})),
     ] {
         api.post(path, &body)
             .await
             .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     }
     // Ohne JSON-Typ, wie ihn ein fremdes Formular senden könnte.
-    let form = Request::post("/api/v1/login/finish")
-        .header(header::CONTENT_TYPE, "text/plain")
-        .body(Body::from(finish_body().to_string()));
-    api.send(form.unwrap())
-        .await
-        .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    for (path, body) in [
+        ("/api/v1/login/finish", finish_body()),
+        (TOTP_LOGIN, totp_login()),
+        (TOTP_START, json!({})),
+        (TOTP_FINISH, json!({"code": "123456"})),
+    ] {
+        let form = Request::post(path)
+            .header(header::COOKIE, COOKIE)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(body.to_string()));
+        api.send(form.unwrap())
+            .await
+            .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
     assert!(api.calls().is_empty());
 }
 
@@ -593,7 +661,7 @@ async fn me_asks_iam_on_every_request() {
         assert_eq!(me.status, StatusCode::OK);
         assert_eq!(
             me.body["data"],
-            json!({"userId": USER, "permissions": ["user.read"]})
+            json!({"userId": USER, "permissions": ["user.read"], "hasTotp": true})
         );
     }
     assert_eq!(api.calls().len(), 2);
@@ -606,6 +674,96 @@ async fn me_asks_iam_on_every_request() {
         api.with_cookie("GET", "/api/v1/me", cookie)
             .await
             .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    }
+}
+
+#[tokio::test]
+async fn a_totp_login_sets_the_session_cookie() {
+    let api = api(FakeIam::default()).await;
+    let login = api.post(TOTP_LOGIN, &totp_login()).await;
+    assert_eq!(login.status, StatusCode::OK);
+    assert_eq!(
+        login.body["data"],
+        json!({"userId": USER, "permissions": ["user.read"], "hasTotp": true})
+    );
+    assert!(!login.body.to_string().contains(SESSION));
+    assert_eq!(
+        login.headers[header::SET_COOKIE],
+        "__Host-flagme_session=sitzung-1; Path=/; Max-Age=2592000; Secure; HttpOnly; SameSite=Strict"
+    );
+    assert_eq!(api.calls(), ["login_with_totp eva 123456"]);
+    assert!(api.woken().await);
+}
+
+#[tokio::test]
+async fn totp_setup_passes_the_session_to_iam() {
+    let api = api(FakeIam::default()).await;
+    let start = api.send_json("POST", TOTP_START, &json!({})).await;
+    assert_eq!(start.status, StatusCode::OK);
+    assert_eq!(
+        start.body["data"],
+        json!({"secret": TOTP_SECRET, "qrRows": ["10", "01"]})
+    );
+    // Noch ist nichts geändert.
+    assert!(!api.woken().await);
+    let finish = api
+        .send_json("POST", TOTP_FINISH, &json!({"code": "123456"}))
+        .await;
+    assert_eq!(
+        (finish.status, &finish.body["code"]),
+        (StatusCode::OK, &json!("OK"))
+    );
+    assert!(finish.body["data"].is_null());
+    assert!(api.woken().await);
+    assert_eq!(
+        api.calls(),
+        ["start_totp sitzung-1", "finish_totp sitzung-1 123456"]
+    );
+
+    // Ohne Cookie fragt die api iam gar nicht erst.
+    for (path, body) in [(TOTP_START, json!({})), (TOTP_FINISH, json!({"code": "1"}))] {
+        api.post(path, &body)
+            .await
+            .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    }
+    assert_eq!(api.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn refused_totp_setups_name_their_reason() {
+    for (reason, grpc, status, code) in [
+        (
+            ErrorReason::TotpCodeInvalid,
+            Code::InvalidArgument,
+            StatusCode::BAD_REQUEST,
+            "TOTP_CODE_INVALID",
+        ),
+        (
+            ErrorReason::LoginTooOld,
+            Code::FailedPrecondition,
+            StatusCode::FORBIDDEN,
+            "LOGIN_TOO_OLD",
+        ),
+        (
+            ErrorReason::ChangeNotAllowed,
+            Code::FailedPrecondition,
+            StatusCode::CONFLICT,
+            "CHANGE_NOT_ALLOWED",
+        ),
+        (
+            ErrorReason::SessionInvalid,
+            Code::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+        ),
+    ] {
+        let api = api(FakeIam::rejecting(grpc, reason)).await;
+        for (path, body) in [(TOTP_START, json!({})), (TOTP_FINISH, json!({"code": "1"}))] {
+            api.send_json("POST", path, &body)
+                .await
+                .failed(status, code);
+        }
+        assert!(!api.woken().await);
     }
 }
 

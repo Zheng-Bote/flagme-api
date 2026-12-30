@@ -247,6 +247,11 @@ async fn events_are_stored_unchanged_and_acknowledged() {
             "group_member_removed",
             Some(request),
         ),
+        (
+            AuditEventKind::TotpRegistered,
+            "totp_registered",
+            Some(request),
+        ),
     ];
     let mut expected: Vec<Row> = Vec::new();
     for (kind, stored, request) in sent {
