@@ -108,8 +108,8 @@ async fn world() -> World {
 
 fn event(kind: AuditEventKind, request: Option<Uuid>) -> AuditEvent {
     use AuditEventKind::{
-        AccountCreated, GroupCreated, GroupMemberAdded, GroupMemberRemoved, RoleChanged,
-        SetupLinkIssued, StatusChanged,
+        AccountCreated, FactorsReset, GroupCreated, GroupMemberAdded, GroupMemberRemoved,
+        RoleChanged, SetupLinkIssued, StatusChanged,
     };
     let id = || Some(Uuid::now_v7().to_string());
     AuditEvent {
@@ -121,7 +121,7 @@ fn event(kind: AuditEventKind, request: Option<Uuid>) -> AuditEvent {
         permission: (kind == AuditEventKind::ActionDenied).then(|| "user.read".into()),
         target_account_id: match kind {
             AccountCreated | SetupLinkIssued | RoleChanged | StatusChanged | GroupMemberAdded
-            | GroupMemberRemoved => id(),
+            | GroupMemberRemoved | FactorsReset => id(),
             _ => None,
         },
         group_id: match kind {
@@ -252,6 +252,7 @@ async fn events_are_stored_unchanged_and_acknowledged() {
             "totp_registered",
             Some(request),
         ),
+        (AuditEventKind::FactorsReset, "factors_reset", Some(request)),
     ];
     let mut expected: Vec<Row> = Vec::new();
     for (kind, stored, request) in sent {

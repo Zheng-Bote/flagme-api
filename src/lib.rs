@@ -35,7 +35,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 4;
+pub const MIN_SCHEMA_VERSION: i64 = 5;
 
 /// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -72,6 +72,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/accounts/{account_id}/setup-link",
             post(accounts::create_setup_link),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/reset-factors",
+            post(accounts::reset_factors),
         )
         .route(
             "/api/v1/groups",

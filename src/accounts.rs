@@ -12,7 +12,7 @@ use service_core::contracts::common::v1::Principal;
 use service_core::contracts::iam::v1::account_service_client::AccountServiceClient;
 use service_core::contracts::iam::v1::{
     self as iam, CreateAccountRequest, CreateGroupRequest, CreateSetupLinkRequest, GroupSelection,
-    ListAccountsRequest, ListGroupsRequest, UpdateAccountRequest,
+    ListAccountsRequest, ListGroupsRequest, ResetFactorsRequest, UpdateAccountRequest,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -131,8 +131,7 @@ struct SetupLinkView {
 }
 
 impl SetupLinkView {
-    fn new(link: Option<iam::SetupLink>) -> Result<Self, Failure> {
-        let link = link.ok_or(Failure::Internal)?;
+    fn new(link: iam::SetupLink) -> Result<Self, Failure> {
         let nanos = i128::from(link.expires_at_micros) * 1000;
         Ok(Self {
             url: link.url,
@@ -147,6 +146,15 @@ impl SetupLinkView {
 struct CreatedView {
     account: AccountView,
     setup_link: SetupLinkView,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetView {
+    account: AccountView,
+    /// Fehlt bei einem Konto, das nicht aktiv ist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_link: Option<SetupLinkView>,
 }
 
 fn client(iam: Channel) -> AccountServiceClient<Channel> {
@@ -269,7 +277,7 @@ pub async fn create_account(
             .into_inner();
         Ok(CreatedView {
             account: created.account.ok_or(Failure::Internal)?.into(),
-            setup_link: SetupLinkView::new(created.setup_link)?,
+            setup_link: SetupLinkView::new(created.setup_link.ok_or(Failure::Internal)?)?,
         })
     };
     let done = (
@@ -334,12 +342,44 @@ pub async fn create_setup_link(
             .await
             .map_err(|s| failure(&s))?
             .into_inner();
-        SetupLinkView::new(created.setup_link)
+        SetupLinkView::new(created.setup_link.ok_or(Failure::Internal)?)
     };
     let done = (
         StatusCode::CREATED,
         "Einrichtungslink erstellt",
         "Er erscheint nur in dieser Antwort; frühere Links gelten nicht mehr.",
+    );
+    changed(&state, id, done, result.await)
+}
+
+pub async fn reset_factors(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestId>,
+    headers: HeaderMap,
+    path: AccountPath,
+    body: Result<Json<Nothing>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let principal = signed_in(&state, &headers).await?;
+        let account_id = account_id(path)?;
+        json(body)?;
+        let reset = client(state.iam.clone())
+            .reset_factors(ResetFactorsRequest {
+                principal,
+                account_id,
+            })
+            .await
+            .map_err(|s| failure(&s))?
+            .into_inner();
+        Ok(ResetView {
+            account: reset.account.ok_or(Failure::Internal)?.into(),
+            setup_link: reset.setup_link.map(SetupLinkView::new).transpose()?,
+        })
+    };
+    let done = (
+        StatusCode::OK,
+        "Faktoren zurückgesetzt",
+        "Passkeys, TOTP und Sessions gelten nicht mehr. Ein neuer Link erscheint nur in dieser Antwort.",
     );
     changed(&state, id, done, result.await)
 }

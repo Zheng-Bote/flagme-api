@@ -25,9 +25,9 @@ use service_core::contracts::iam::v1::{
     FinishSetupRequest, FinishSetupResponse, FinishTotpSetupRequest, FinishTotpSetupResponse,
     Group, ListAccountsRequest, ListAccountsResponse, ListGroupsRequest, ListGroupsResponse,
     LoginWithTotpRequest, LoginWithTotpResponse, LogoutRequest, LogoutResponse,
-    ResolveSessionRequest, ResolveSessionResponse, SetupLink, StartLoginRequest,
-    StartLoginResponse, StartSetupRequest, StartSetupResponse, StartTotpSetupRequest,
-    StartTotpSetupResponse, UpdateAccountRequest, UpdateAccountResponse,
+    ResetFactorsRequest, ResetFactorsResponse, ResolveSessionRequest, ResolveSessionResponse,
+    SetupLink, StartLoginRequest, StartLoginResponse, StartSetupRequest, StartSetupResponse,
+    StartTotpSetupRequest, StartTotpSetupResponse, UpdateAccountRequest, UpdateAccountResponse,
 };
 use service_core::health::{Serving, health_reporter};
 use service_core::rejection;
@@ -259,6 +259,19 @@ impl AccountService for FakeIam {
             .await?;
         Ok(Response::new(CreateSetupLinkResponse {
             setup_link: Some(link()),
+        }))
+    }
+    /// Nur `USER` ist aktiv und bekommt einen Link.
+    async fn reset_factors(
+        &self,
+        r: tonic::Request<ResetFactorsRequest>,
+    ) -> Result<Response<ResetFactorsResponse>, Status> {
+        let r = r.into_inner();
+        self.account_call(r.principal, format!("reset_factors {}", r.account_id))
+            .await?;
+        Ok(Response::new(ResetFactorsResponse {
+            account: Some(eva()),
+            setup_link: (r.account_id == USER).then(link),
         }))
     }
     async fn list_groups(
@@ -874,7 +887,7 @@ async fn only_a_missing_permission_is_403_and_wakes_the_audit_log() {
 }
 
 /// Jede Änderung an Konten und Gruppen mit einer gültigen Anfrage.
-fn changes() -> [(&'static str, String, Value); 4] {
+fn changes() -> [(&'static str, String, Value); 5] {
     [
         (
             "POST",
@@ -887,6 +900,11 @@ fn changes() -> [(&'static str, String, Value); 4] {
             json!({"role": "viewer", "status": "locked", "groupIds": []}),
         ),
         ("POST", format!("{ACCOUNTS}/{USER}/setup-link"), json!({})),
+        (
+            "POST",
+            format!("{ACCOUNTS}/{USER}/reset-factors"),
+            json!({}),
+        ),
         ("POST", GROUPS.into(), json!({"name": "Familie"})),
     ]
 }
@@ -919,6 +937,11 @@ async fn changes_reach_iam_and_wake_the_audit_log() {
             format!("create_setup_link {USER}"),
         ),
         (
+            StatusCode::OK,
+            json!({"account": eva_json(), "setupLink": link_json()}),
+            format!("reset_factors {USER}"),
+        ),
+        (
             StatusCode::CREATED,
             json!({"id": GROUP, "name": "Familie"}),
             "create_group Familie".into(),
@@ -932,6 +955,17 @@ async fn changes_reach_iam_and_wake_the_audit_log() {
         assert_eq!(api.calls().last(), Some(&call));
         assert!(api.woken().await, "{path}");
     }
+}
+
+/// Ein Konto, das nicht aktiv ist: Der Schlüssel fehlt, statt leer zu sein.
+#[tokio::test]
+async fn a_reset_without_a_link_names_none() {
+    let api = api(FakeIam::default()).await;
+    let path = format!("{ACCOUNTS}/{GROUP}/reset-factors");
+    let reply = api.send_json("POST", &path, &json!({})).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["data"], json!({"account": eva_json()}));
+    assert!(api.woken().await);
 }
 
 #[tokio::test]
@@ -986,6 +1020,7 @@ async fn unreadable_changes_never_reach_iam() {
     let api = api(FakeIam::default()).await;
     let account = format!("{ACCOUNTS}/{USER}");
     let link = format!("{account}/setup-link");
+    let reset = format!("{account}/reset-factors");
     for (method, path, body) in [
         ("POST", ACCOUNTS, json!({})),
         (
@@ -1004,6 +1039,7 @@ async fn unreadable_changes_never_reach_iam() {
         ("PATCH", &account, json!({"role": null, "status": "locked"})),
         ("PATCH", &account, json!({"groupIds": null})),
         ("POST", &link, json!({"mehr": 1})),
+        ("POST", &reset, json!({"mehr": 1})),
         ("POST", GROUPS, json!({"name": 1})),
     ] {
         api.send_json(method, path, &body)
@@ -1011,7 +1047,11 @@ async fn unreadable_changes_never_reach_iam() {
             .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     }
     // Eine ID, die keine ist, sieht aus wie ein unbekanntes Konto.
-    for (method, path) in [("PATCH", "x"), ("POST", "x/setup-link")] {
+    for (method, path) in [
+        ("PATCH", "x"),
+        ("POST", "x/setup-link"),
+        ("POST", "x/reset-factors"),
+    ] {
         api.send_json(method, &format!("{ACCOUNTS}/{path}"), &json!({}))
             .await
             .failed(StatusCode::NOT_FOUND, "NOT_FOUND");
