@@ -87,6 +87,7 @@ const fn stored(kind: AuditEventKind) -> Option<&'static str> {
         AuditEventKind::GroupMemberAdded => Some("group_member_added"),
         AuditEventKind::GroupMemberRemoved => Some("group_member_removed"),
         AuditEventKind::TotpRegistered => Some("totp_registered"),
+        AuditEventKind::FactorsReset => Some("factors_reset"),
     }
 }
 
@@ -121,7 +122,7 @@ impl Details {
                 new_value: Some(AccountStatus::from_name(event.new_value.as_deref()?)?.as_str()),
                 ..Self::default()
             },
-            AuditEventKind::SetupLinkIssued => Self {
+            AuditEventKind::SetupLinkIssued | AuditEventKind::FactorsReset => Self {
                 target: Some(id(target)?),
                 ..Self::default()
             },
@@ -364,8 +365,8 @@ mod tests {
     #[test]
     fn account_events_name_exactly_what_belongs_to_them() {
         use AuditEventKind::{
-            AccountCreated, GroupCreated, GroupMemberAdded, GroupMemberRemoved, RoleChanged,
-            SetupLinkIssued, StatusChanged,
+            AccountCreated, FactorsReset, GroupCreated, GroupMemberAdded, GroupMemberRemoved,
+            RoleChanged, SetupLinkIssued, StatusChanged,
         };
         let (target, group) = (Uuid::from_u128(5), Uuid::from_u128(6));
         for (kind, with_target, with_group, value) in [
@@ -376,6 +377,7 @@ mod tests {
             (GroupCreated, false, true, None),
             (GroupMemberAdded, true, true, None),
             (GroupMemberRemoved, true, true, None),
+            (FactorsReset, true, false, None),
         ] {
             let valid = AuditEvent {
                 kind: kind.into(),

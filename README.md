@@ -2,7 +2,7 @@
 
 Teil von [FlagMe - The Geo Gallery](https://github.com/Zheng-Bote/flag-me_gallery).
 
-Öffentliche HTTP-Schnittstelle. Health, Einrichtung von Passkey und TOTP, Anmeldung mit beiden, Abmeldung, das angemeldete Konto sowie Konten und Gruppen auflisten und ändern; der Vertrag steht in `contracts/openapi/api.yaml` im Haupt-Repo.
+Öffentliche HTTP-Schnittstelle. Health, Einrichtung von Passkey und TOTP, Anmeldung mit beiden, Abmeldung, das angemeldete Konto, Konten und Gruppen auflisten und ändern sowie verlorene Faktoren eines Kontos zurücksetzen; der Vertrag steht in `contracts/openapi/api.yaml` im Haupt-Repo.
 
 - `flagme-api <einstellungen.json>` ist der Service. Er führt nie Migrationen aus.
 - `flagme-api-migrate <einstellungen.json>` legt als eigener Schritt mit der Rolle `api_owner` das Schema `audit` an.
