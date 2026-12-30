@@ -14,6 +14,9 @@ struct Entry {
     kind: String,
     account_id: String,
     request_id: Option<String>,
+    target_account_id: Option<String>,
+    group_id: Option<String>,
+    new_value: Option<String>,
 }
 
 #[tokio::test]
@@ -30,7 +33,9 @@ async fn the_browser_run_is_recorded() {
     let end = Instant::now() + Duration::from_secs(10);
     let recorded = loop {
         let recorded: Vec<Entry> = sqlx::query_as(
-            "SELECT kind, account_id::text, request_id::text FROM audit.events ORDER BY id",
+            "SELECT kind, account_id::text, request_id::text, target_account_id::text,
+                    group_id::text, new_value
+             FROM audit.events ORDER BY id",
         )
         .fetch_all(&mut owner)
         .await

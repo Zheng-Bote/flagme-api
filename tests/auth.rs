@@ -20,10 +20,12 @@ use service_core::contracts::iam::v1::account_service_server::{
 };
 use service_core::contracts::iam::v1::auth_service_server::{AuthService, AuthServiceServer};
 use service_core::contracts::iam::v1::{
-    Account, FinishLoginRequest, FinishLoginResponse, FinishSetupRequest, FinishSetupResponse,
-    ListAccountsRequest, ListAccountsResponse, LogoutRequest, LogoutResponse,
-    ResolveSessionRequest, ResolveSessionResponse, StartLoginRequest, StartLoginResponse,
-    StartSetupRequest, StartSetupResponse,
+    Account, CreateAccountRequest, CreateAccountResponse, CreateGroupRequest, CreateGroupResponse,
+    CreateSetupLinkRequest, CreateSetupLinkResponse, FinishLoginRequest, FinishLoginResponse,
+    FinishSetupRequest, FinishSetupResponse, Group, ListAccountsRequest, ListAccountsResponse,
+    ListGroupsRequest, ListGroupsResponse, LogoutRequest, LogoutResponse, ResolveSessionRequest,
+    ResolveSessionResponse, SetupLink, StartLoginRequest, StartLoginResponse, StartSetupRequest,
+    StartSetupResponse, UpdateAccountRequest, UpdateAccountResponse,
 };
 use service_core::health::{Serving, health_reporter};
 use service_core::rejection;
@@ -38,6 +40,7 @@ const CEREMONY: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const SESSION: &str = "sitzung-1";
 const ANONYMOUS: &str = "anonym";
 const ACCOUNTS: &str = "/api/v1/accounts";
+const GROUPS: &str = "/api/v1/groups";
 const COOKIE: &str = "__Host-flagme_session=sitzung-1";
 
 /// Kennt genau eine Session. `fail` lässt jeden Aufruf mit diesem Code scheitern.
@@ -45,7 +48,7 @@ const COOKIE: &str = "__Host-flagme_session=sitzung-1";
 struct FakeIam {
     fail: Option<Code>,
     reason: Option<ErrorReason>,
-    /// Nur die Kontenliste scheitert, so.
+    /// Nur der `AccountService` scheitert, so.
     accounts: Option<(Code, Option<ErrorReason>)>,
     /// Antwortet nie.
     hang: bool,
@@ -171,27 +174,129 @@ impl AccountService for FakeIam {
         r: tonic::Request<ListAccountsRequest>,
     ) -> Result<Response<ListAccountsResponse>, Status> {
         let r = r.into_inner();
-        // Der Principal kommt unverändert an, auch mit seinen Berechtigungen.
-        assert_eq!(r.principal, Some(Principal { kind: Some(user()) }));
-        self.called(format!("list_accounts {} {}", r.limit, r.offset))
-            .await?;
-        match self.accounts {
-            Some((code, Some(reason))) => {
-                return Err(rejection::status(code, reason, "geheimer Grund"));
-            }
-            Some((code, None)) => return Err(Status::new(code, "geheimer Grund")),
-            None => {}
-        }
+        self.account_call(
+            r.principal,
+            format!("list_accounts {} {}", r.limit, r.offset),
+        )
+        .await?;
         Ok(Response::new(ListAccountsResponse {
-            accounts: vec![Account {
-                id: USER.into(),
-                user_name: "eva".into(),
-                display_name: "Eva".into(),
-                status: "active".into(),
-                role: "admin".into(),
-            }],
+            accounts: vec![eva()],
             total: 7,
         }))
+    }
+    async fn create_account(
+        &self,
+        r: tonic::Request<CreateAccountRequest>,
+    ) -> Result<Response<CreateAccountResponse>, Status> {
+        let mut r = r.into_inner();
+        self.account_call(r.principal.take(), format!("create_account {r:?}"))
+            .await?;
+        Ok(Response::new(CreateAccountResponse {
+            account: Some(eva()),
+            setup_link: Some(link()),
+        }))
+    }
+    async fn update_account(
+        &self,
+        r: tonic::Request<UpdateAccountRequest>,
+    ) -> Result<Response<UpdateAccountResponse>, Status> {
+        let mut r = r.into_inner();
+        let groups = r.groups.take().map(|g| g.group_ids);
+        let what = format!(
+            "update_account {} {:?} {:?} {groups:?}",
+            r.account_id, r.role, r.status
+        );
+        self.account_call(r.principal, what).await?;
+        Ok(Response::new(UpdateAccountResponse {
+            account: Some(eva()),
+        }))
+    }
+    async fn create_setup_link(
+        &self,
+        r: tonic::Request<CreateSetupLinkRequest>,
+    ) -> Result<Response<CreateSetupLinkResponse>, Status> {
+        let r = r.into_inner();
+        self.account_call(r.principal, format!("create_setup_link {}", r.account_id))
+            .await?;
+        Ok(Response::new(CreateSetupLinkResponse {
+            setup_link: Some(link()),
+        }))
+    }
+    async fn list_groups(
+        &self,
+        r: tonic::Request<ListGroupsRequest>,
+    ) -> Result<Response<ListGroupsResponse>, Status> {
+        let r = r.into_inner();
+        self.account_call(r.principal, format!("list_groups {} {}", r.limit, r.offset))
+            .await?;
+        Ok(Response::new(ListGroupsResponse {
+            groups: vec![family()],
+            total: 1,
+        }))
+    }
+    async fn create_group(
+        &self,
+        r: tonic::Request<CreateGroupRequest>,
+    ) -> Result<Response<CreateGroupResponse>, Status> {
+        let r = r.into_inner();
+        self.account_call(r.principal, format!("create_group {}", r.name))
+            .await?;
+        Ok(Response::new(CreateGroupResponse {
+            group: Some(family()),
+        }))
+    }
+}
+
+impl FakeIam {
+    async fn account_call(&self, principal: Option<Principal>, what: String) -> Result<(), Status> {
+        // Der Principal kommt unverändert an, auch mit seinen Berechtigungen.
+        assert_eq!(principal, Some(Principal { kind: Some(user()) }));
+        self.called(what).await?;
+        match self.accounts {
+            Some((code, Some(reason))) => Err(rejection::status(code, reason, "geheimer Grund")),
+            Some((code, None)) => Err(Status::new(code, "geheimer Grund")),
+            None => Ok(()),
+        }
+    }
+}
+
+const GROUP: &str = "0198c0de-0000-7000-8000-000000000002";
+const LINK: &str = "http://localhost:4200/setup#token=streng-geheim";
+
+fn eva() -> Account {
+    Account {
+        id: USER.into(),
+        user_name: "eva".into(),
+        display_name: "Eva".into(),
+        status: "active".into(),
+        role: "admin".into(),
+        group_ids: vec![GROUP.into()],
+        has_passkey: true,
+    }
+}
+
+fn eva_json() -> Value {
+    json!({
+        "id": USER, "userName": "eva", "displayName": "Eva", "status": "active",
+        "role": "admin", "groupIds": [GROUP], "hasPasskey": true,
+    })
+}
+
+fn link() -> SetupLink {
+    SetupLink {
+        url: LINK.into(),
+        expires_at_micros: 1_798_549_200_123_456,
+    }
+}
+
+fn link_json() -> Value {
+    json!({"url": LINK, "expiresAt": "2026-12-29T13:00:00.123456Z"})
+}
+
+fn family() -> Group {
+    Group {
+        id: GROUP.into(),
+        name: "Familie".into(),
     }
 }
 
@@ -284,6 +389,17 @@ impl Api {
         self.send(request.unwrap()).await
     }
 
+    /// JSON mit gültiger Session.
+    async fn send_json(&self, method: &str, path: &str, body: &Value) -> Reply {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, COOKIE)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()));
+        self.send(request.unwrap()).await
+    }
+
     /// Wurde der Abholer des Audit-Logs seit der letzten Frage geweckt?
     async fn woken(&self) -> bool {
         let called = self.state.audit.called();
@@ -317,7 +433,10 @@ async fn setup_and_login_set_the_session_cookie() {
             .post(&format!("/api/v1/{kind}/finish"), &finish_body())
             .await;
         assert_eq!(finish.status, StatusCode::OK);
-        assert_eq!(finish.body["data"], json!({"userId": USER}));
+        assert_eq!(
+            finish.body["data"],
+            json!({"userId": USER, "permissions": ["user.read"]})
+        );
         assert!(!finish.body.to_string().contains(SESSION));
         assert_eq!(
             finish.headers[header::SET_COOKIE],
@@ -472,7 +591,10 @@ async fn me_asks_iam_on_every_request() {
             .with_cookie("GET", "/api/v1/me", "__Host-flagme_session=sitzung-1")
             .await;
         assert_eq!(me.status, StatusCode::OK);
-        assert_eq!(me.body["data"], json!({"userId": USER}));
+        assert_eq!(
+            me.body["data"],
+            json!({"userId": USER, "permissions": ["user.read"]})
+        );
     }
     assert_eq!(api.calls().len(), 2);
     for cookie in [
@@ -499,13 +621,7 @@ async fn accounts_are_a_page_with_its_position() {
             .with_cookie("GET", &format!("{ACCOUNTS}{query}"), COOKIE)
             .await;
         assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(
-            reply.body["data"],
-            json!([{
-                "id": USER, "userName": "eva", "displayName": "Eva",
-                "status": "active", "role": "admin",
-            }])
-        );
+        assert_eq!(reply.body["data"], json!([eva_json()]));
         let meta = &reply.body["meta"];
         assert_eq!(
             [&meta["count"], &meta["limit"], &meta["offset"]],
@@ -596,6 +712,255 @@ async fn only_a_missing_permission_is_403_and_wakes_the_audit_log() {
             .await
             .failed(status, name);
         assert!(!api.woken().await, "{code:?}");
+    }
+}
+
+/// Jede Änderung an Konten und Gruppen mit einer gültigen Anfrage.
+fn changes() -> [(&'static str, String, Value); 4] {
+    [
+        (
+            "POST",
+            ACCOUNTS.into(),
+            json!({"userName": "eva", "displayName": "Eva", "role": "editor", "groupIds": [GROUP]}),
+        ),
+        (
+            "PATCH",
+            format!("{ACCOUNTS}/{USER}"),
+            json!({"role": "viewer", "status": "locked", "groupIds": []}),
+        ),
+        ("POST", format!("{ACCOUNTS}/{USER}/setup-link"), json!({})),
+        ("POST", GROUPS.into(), json!({"name": "Familie"})),
+    ]
+}
+
+#[tokio::test]
+async fn changes_reach_iam_and_wake_the_audit_log() {
+    let answers = [
+        (
+            StatusCode::CREATED,
+            json!({"account": eva_json(), "setupLink": link_json()}),
+            format!(
+                "create_account {:?}",
+                CreateAccountRequest {
+                    principal: None,
+                    user_name: "eva".into(),
+                    display_name: "Eva".into(),
+                    role: "editor".into(),
+                    group_ids: vec![GROUP.into()],
+                }
+            ),
+        ),
+        (
+            StatusCode::OK,
+            eva_json(),
+            format!(r#"update_account {USER} Some("viewer") Some("locked") Some([])"#),
+        ),
+        (
+            StatusCode::CREATED,
+            link_json(),
+            format!("create_setup_link {USER}"),
+        ),
+        (
+            StatusCode::CREATED,
+            json!({"id": GROUP, "name": "Familie"}),
+            "create_group Familie".into(),
+        ),
+    ];
+    let api = api(FakeIam::default()).await;
+    for ((method, path, body), (status, data, call)) in changes().into_iter().zip(answers) {
+        let reply = api.send_json(method, &path, &body).await;
+        assert_eq!((reply.status, &reply.body["code"]), (status, &json!("OK")));
+        assert_eq!(reply.body["data"], data, "{path}");
+        assert_eq!(api.calls().last(), Some(&call));
+        assert!(api.woken().await, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_update_names_only_what_changes() {
+    let api = api(FakeIam::default()).await;
+    let path = format!("{ACCOUNTS}/{USER}");
+    for (body, sent) in [
+        (
+            json!({"role": "admin"}),
+            r#"Some("admin") None None"#.to_owned(),
+        ),
+        (
+            json!({"status": "active"}),
+            r#"None Some("active") None"#.to_owned(),
+        ),
+        (
+            json!({"groupIds": [GROUP]}),
+            format!(r#"None None Some(["{GROUP}"])"#),
+        ),
+    ] {
+        api.send_json("PATCH", &path, &body).await;
+        let call = format!("update_account {USER} {sent}");
+        assert_eq!(api.calls().last(), Some(&call));
+    }
+}
+
+#[tokio::test]
+async fn groups_are_a_page_with_its_position() {
+    let api = api(FakeIam::default()).await;
+    let reply = api
+        .with_cookie("GET", &format!("{GROUPS}?limit=2&offset=1"), COOKIE)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.body["data"],
+        json!([{"id": GROUP, "name": "Familie"}])
+    );
+    let meta = &reply.body["meta"];
+    assert_eq!(
+        [&meta["count"], &meta["limit"], &meta["offset"]],
+        [&json!(1), &json!(2), &json!(1)]
+    );
+    assert_eq!(api.calls().last(), Some(&"list_groups 2 1".to_owned()));
+    api.with_cookie("GET", &format!("{GROUPS}?limit=0"), COOKIE)
+        .await
+        .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    assert!(!api.woken().await);
+}
+
+#[tokio::test]
+async fn unreadable_changes_never_reach_iam() {
+    let api = api(FakeIam::default()).await;
+    let account = format!("{ACCOUNTS}/{USER}");
+    let link = format!("{account}/setup-link");
+    for (method, path, body) in [
+        ("POST", ACCOUNTS, json!({})),
+        (
+            "POST",
+            ACCOUNTS,
+            json!({"userName": "e", "displayName": "E", "role": "viewer", "groupIds": ["x"]}),
+        ),
+        (
+            "POST",
+            ACCOUNTS,
+            json!({"userName": "e", "displayName": "E", "role": "viewer", "groupIds": [],
+                   "status": "locked"}),
+        ),
+        // Der Benutzername ist fest, und `null` ist keine Angabe.
+        ("PATCH", &account, json!({"userName": "neu"})),
+        ("PATCH", &account, json!({"role": null, "status": "locked"})),
+        ("PATCH", &account, json!({"groupIds": null})),
+        ("POST", &link, json!({"mehr": 1})),
+        ("POST", GROUPS, json!({"name": 1})),
+    ] {
+        api.send_json(method, path, &body)
+            .await
+            .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+    // Eine ID, die keine ist, sieht aus wie ein unbekanntes Konto.
+    for (method, path) in [("PATCH", "x"), ("POST", "x/setup-link")] {
+        api.send_json(method, &format!("{ACCOUNTS}/{path}"), &json!({}))
+            .await
+            .failed(StatusCode::NOT_FOUND, "NOT_FOUND");
+    }
+    // Ohne JSON-Typ, wie ihn ein fremdes Formular senden könnte.
+    for (method, path, body) in changes() {
+        let form = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, COOKIE)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(body.to_string()));
+        api.send(form.unwrap())
+            .await
+            .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+    assert!(api.calls().iter().all(|c| c.starts_with("resolve_session")));
+    assert!(!api.woken().await);
+}
+
+#[tokio::test]
+async fn changes_need_a_session() {
+    let api = api(FakeIam::default()).await;
+    for (method, path, body) in changes() {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()));
+        api.send(request.unwrap())
+            .await
+            .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    }
+    assert!(api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_changes_name_their_code() {
+    for (code, reason, status, name, wakes) in [
+        (
+            Code::PermissionDenied,
+            Some(ErrorReason::PermissionMissing),
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            true,
+        ),
+        (
+            Code::Unauthenticated,
+            Some(ErrorReason::SessionInvalid),
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+            false,
+        ),
+        (
+            Code::InvalidArgument,
+            Some(ErrorReason::InputInvalid),
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            false,
+        ),
+        (
+            Code::NotFound,
+            Some(ErrorReason::AccountNotFound),
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            false,
+        ),
+        (
+            Code::AlreadyExists,
+            Some(ErrorReason::UserNameTaken),
+            StatusCode::CONFLICT,
+            "USER_NAME_TAKEN",
+            false,
+        ),
+        (
+            Code::AlreadyExists,
+            Some(ErrorReason::GroupNameTaken),
+            StatusCode::CONFLICT,
+            "GROUP_NAME_TAKEN",
+            false,
+        ),
+        (
+            Code::FailedPrecondition,
+            Some(ErrorReason::ChangeNotAllowed),
+            StatusCode::CONFLICT,
+            "CHANGE_NOT_ALLOWED",
+            false,
+        ),
+        (
+            Code::Unavailable,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            false,
+        ),
+    ] {
+        let api = api(FakeIam {
+            accounts: Some((code, reason)),
+            ..FakeIam::default()
+        })
+        .await;
+        for (method, path, body) in changes() {
+            api.send_json(method, &path, &body)
+                .await
+                .failed(status, name);
+            assert_eq!(api.woken().await, wakes, "{name}");
+        }
     }
 }
 
