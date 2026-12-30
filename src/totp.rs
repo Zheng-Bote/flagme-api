@@ -1,5 +1,7 @@
 //! TOTP einrichten und damit anmelden. Geprüft wird alles in iam (AD-47).
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
@@ -10,10 +12,16 @@ use service_core::contracts::iam::v1::{
     FinishTotpSetupRequest, LoginWithTotpRequest, StartTotpSetupRequest,
 };
 
+use tokio::time::{Instant, sleep_until};
+
 use crate::accounts::Nothing;
 use crate::auth::{Failure, Session, client, failure, respond, respond_empty, signed_in};
 use crate::request_id::RequestId;
 use crate::{AppState, cookie};
+
+/// So lange dauert eine abgewiesene Anmeldung mindestens. Sonst verriete die Zeit, ob iam
+/// einen Fehlversuch festgeschrieben hat, es das Konto also mit TOTP gibt.
+const REJECTED_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +118,7 @@ pub async fn login(
     let Ok(Json(TotpLogin { user_name, code })) = body else {
         return Failure::InvalidRequest.respond(id);
     };
+    let started = Instant::now();
     let session = client(state.iam)
         .login_with_totp(LoginWithTotpRequest { user_name, code })
         .await
@@ -120,5 +129,8 @@ pub async fn login(
             has_totp: r.has_totp,
         })
         .map_err(|s| failure(&s));
+    if matches!(session, Err(Failure::LoginFailed)) {
+        sleep_until(started + REJECTED_AFTER).await;
+    }
     signed_in(id, "Angemeldet", session, &state.audit)
 }

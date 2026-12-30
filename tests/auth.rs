@@ -1,13 +1,15 @@
 //! Endpunkte, Cookie und Fehlerabbildung gegen einen iam-Ersatz.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use flagme_api::AppState;
 use flagme_api::audit::Wake;
+use flagme_api::rate_limit::Limits;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use service_core::client::channel;
@@ -45,6 +47,9 @@ const TOTP_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const ACCOUNTS: &str = "/api/v1/accounts";
 const GROUPS: &str = "/api/v1/groups";
 const COOKIE: &str = "__Host-flagme_session=sitzung-1";
+const CSRF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const CSRF_COOKIE: &str =
+    "__Host-flagme_csrf=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Kennt genau eine Session. `fail` lässt jeden Aufruf mit diesem Code scheitern.
 #[derive(Clone, Default)]
@@ -363,6 +368,8 @@ fn user() -> Kind {
 struct Api {
     state: AppState,
     iam: FakeIam,
+    /// Millisekunden auf der Uhr des Rate Limits; sie steht, bis ein Test sie stellt.
+    clock: Arc<AtomicU64>,
     _dir: tempfile::TempDir,
 }
 
@@ -370,6 +377,15 @@ struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     body: Value,
+}
+
+/// Jedes Cookie der api trägt alle Merkmale, in jedem Test (AD-47).
+fn assert_protected(cookie: &str) {
+    assert!(cookie.starts_with("__Host-"), "{cookie}");
+    let parts: Vec<&str> = cookie.split("; ").collect();
+    for part in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+        assert!(parts.contains(&part), "{part} fehlt: {cookie}");
+    }
 }
 
 impl Reply {
@@ -396,19 +412,31 @@ async fn api(iam: FakeIam) -> Api {
             .add_service(AccountServiceServer::new(iam.clone()))
             .serve_with_incoming(UnixListenerStream::new(listener)),
     );
+    let clock = Arc::new(AtomicU64::new(0));
+    let shown = clock.clone();
     Api {
         state: AppState {
             iam: channel(path, "api"),
             webauthn: channel(dir.path().join("webauthn.sock"), "api"),
             audit: Wake::default(),
+            limits: Limits::with_clock(move || Duration::from_millis(shown.load(Ordering::SeqCst))),
         },
         iam,
+        clock,
         _dir: dir,
     }
 }
 
 impl Api {
-    async fn send(&self, request: Request<Body>) -> Reply {
+    /// Mit gültigem CSRF-Token, wie es die Weboberfläche immer mitschickt.
+    async fn send(&self, mut request: Request<Body>) -> Reply {
+        let headers = request.headers_mut();
+        headers.append(header::COOKIE, HeaderValue::from_static(CSRF_COOKIE));
+        headers.append("x-csrf-token", HeaderValue::from_static(CSRF));
+        self.send_as_is(request).await
+    }
+
+    async fn send_as_is(&self, request: Request<Body>) -> Reply {
         let response = flagme_api::router(self.state.clone())
             .oneshot(request)
             .await
@@ -418,6 +446,10 @@ impl Api {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], status.as_u16());
+        assert_eq!(headers["x-request-id"], body["id"].as_str().unwrap());
+        for cookie in headers.get_all(header::SET_COOKIE) {
+            assert_protected(cookie.to_str().unwrap());
+        }
         Reply {
             status,
             headers,
@@ -578,7 +610,7 @@ async fn a_silent_iam_ends_as_503_within_the_budget() {
         ..FakeIam::default()
     })
     .await;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     api.post("/api/v1/login/start", &json!({}))
         .await
         .failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
@@ -1308,4 +1340,481 @@ async fn a_dropped_request_is_logged_without_a_status() {
     assert_eq!(entries[1].1.0["status"], "200");
     assert_eq!(entries[2].1.0["method"], "\"andere\"");
     assert!(!format!("{entries:?}").to_lowercase().contains("geheim"));
+}
+
+/// Alle Routen, die etwas ändern oder iam dazu auffordern, mit gültigem Inhalt.
+fn changing_routes() -> Vec<(&'static str, String, Value)> {
+    let mut routes: Vec<(&'static str, String, Value)> = [
+        ("/api/v1/setup/start", json!({"token": "x"})),
+        ("/api/v1/setup/finish", finish_body()),
+        ("/api/v1/login/start", json!({})),
+        ("/api/v1/login/finish", finish_body()),
+        (TOTP_LOGIN, totp_login()),
+        ("/api/v1/logout", json!({})),
+        (TOTP_START, json!({})),
+        (TOTP_FINISH, json!({"code": "123456"})),
+    ]
+    .map(|(path, body)| ("POST", path.to_owned(), body))
+    .into();
+    routes.extend(changes());
+    routes
+}
+
+/// Mit gültiger Session und genau diesen weiteren Kopfzeilen.
+fn plain(method: &str, path: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::COOKIE, COOKIE)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+fn from(address: &str) -> Request<Body> {
+    Request::get("/api/v1/csrf")
+        .header("X-Forwarded-For", address)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_change_needs_the_csrf_token() {
+    let api = api(FakeIam::default()).await;
+    let other = CSRF.replace('0', "1");
+    let (upper, short) = (CSRF.to_uppercase(), &CSRF[..63]);
+    let short_cookie = format!("__Host-flagme_csrf={short}");
+    let upper_cookie = format!("__Host-flagme_csrf={upper}");
+    let (cookie, sent) = (("Cookie", CSRF_COOKIE), ("X-CSRF-Token", CSRF));
+    for (method, path, body) in changing_routes() {
+        for headers in [
+            &[][..],
+            &[cookie],
+            &[sent],
+            &[cookie, ("X-CSRF-Token", other.as_str())],
+            &[cookie, ("X-CSRF-Token", "")],
+            &[cookie, sent, sent],
+            &[cookie, cookie, sent],
+            // Beide gleich, aber nicht von der api.
+            &[("Cookie", "__Host-flagme_csrf="), ("X-CSRF-Token", "")],
+            &[("Cookie", short_cookie.as_str()), ("X-CSRF-Token", short)],
+            &[("Cookie", upper_cookie.as_str()), ("X-CSRF-Token", &upper)],
+        ] {
+            // Hier zählt nur das Token, nicht die Zahl der Anfragen.
+            api.wait(60_000);
+            api.send_as_is(plain(method, &path, &body, headers))
+                .await
+                .failed(StatusCode::FORBIDDEN, "CSRF_TOKEN_INVALID");
+        }
+    }
+    assert!(api.calls().is_empty());
+    assert!(!api.woken().await);
+
+    for (method, path, body) in changing_routes() {
+        let calls = api.calls().len();
+        let reply = api
+            .send_as_is(plain(method, &path, &body, &[cookie, sent]))
+            .await;
+        assert!(reply.status.is_success(), "{path}: {}", reply.body);
+        assert!(api.calls().len() > calls, "{path}");
+    }
+}
+
+/// Auch unbekannte Methoden und Adressen; nur Lesen geht ohne.
+#[tokio::test]
+async fn only_get_and_head_need_no_token() {
+    let api = api(FakeIam::default()).await;
+    for (method, path) in [
+        ("DELETE", "/api/v1/me"),
+        ("OPTIONS", "/api/v1/logout"),
+        ("PUT", "/gibt/es/nicht"),
+        ("POST", "/health"),
+    ] {
+        api.send_as_is(plain(method, path, &json!({}), &[]))
+            .await
+            .failed(StatusCode::FORBIDDEN, "CSRF_TOKEN_INVALID");
+    }
+    let me = api
+        .send_as_is(plain("GET", "/api/v1/me", &json!({}), &[]))
+        .await;
+    assert_eq!(me.status, StatusCode::OK);
+    let head = flagme_api::router(api.state.clone())
+        .oneshot(plain("HEAD", "/api/v1/me", &json!({}), &[]))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_csrf_token_stays_while_its_cookie_is_valid() {
+    let api = api(FakeIam::default()).await;
+    let ask = |cookies: &[&str]| {
+        let mut request = Request::get("/api/v1/csrf");
+        for cookie in cookies {
+            request = request.header(header::COOKIE, *cookie);
+        }
+        api.send_as_is(request.body(Body::empty()).unwrap())
+    };
+    let mut seen = Vec::new();
+    for cookies in [
+        &[][..],
+        &["__Host-flagme_csrf=unlesbar"],
+        &[CSRF_COOKIE, CSRF_COOKIE],
+    ] {
+        let reply = ask(cookies).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let token = reply.body["data"]["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reply.headers[header::SET_COOKIE],
+            format!("__Host-flagme_csrf={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
+        );
+        assert_eq!(token.len(), 64);
+        assert!(!seen.contains(&token));
+        seen.push(token);
+    }
+    let cookie = format!("__Host-flagme_csrf={}", seen[0]);
+    let again = ask(&[&cookie]).await;
+    assert_eq!(again.body["data"], json!({"token": seen[0]}));
+    assert!(!again.headers.contains_key(header::SET_COOKIE));
+
+    let sent = [("Cookie", cookie.as_str()), ("X-CSRF-Token", &seen[0])];
+    let logout = plain("POST", "/api/v1/logout", &json!({}), &sent);
+    assert_eq!(api.send_as_is(logout).await.status, StatusCode::OK);
+    assert_eq!(api.calls(), ["logout sitzung-1"]);
+}
+
+impl Reply {
+    fn limited(&self, seconds: &str) {
+        self.failed(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
+        assert_eq!(self.headers[header::RETRY_AFTER], seconds);
+    }
+}
+
+impl Api {
+    fn wait(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    async fn all_ok(&self, count: usize, request: impl Fn() -> Request<Body>) {
+        for n in 0..count {
+            let reply = self.send(request()).await;
+            assert_eq!(reply.status, StatusCode::OK, "Anfrage {n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_address_gets_200_at_once_and_10_per_second() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(200, || from("192.0.2.1")).await;
+    api.send(from("192.0.2.1")).await.limited("1");
+    // Auch mit gültigem Token kommt nichts bei iam an.
+    let login = || {
+        Request::post("/api/v1/login/start")
+            .header("X-Forwarded-For", "192.0.2.1")
+            .body(Body::empty())
+            .unwrap()
+    };
+    api.send(login()).await.limited("1");
+    assert!(api.calls().is_empty());
+    // Ein anderer Client merkt davon nichts.
+    api.all_ok(1, || from("192.0.2.2")).await;
+
+    api.wait(1_000);
+    api.all_ok(10, || from("192.0.2.1")).await;
+    api.send(from("192.0.2.1")).await.limited("1");
+}
+
+#[tokio::test]
+async fn the_client_cannot_choose_its_address() {
+    let api = api(FakeIam::default()).await;
+    for n in 0..200 {
+        let forged = from(&format!("198.51.100.{n}, 192.0.2.1"));
+        assert_eq!(api.send(forged).await.status, StatusCode::OK);
+    }
+    api.send(from("203.0.113.5, 192.0.2.1")).await.limited("1");
+    let mut two = from("203.0.113.5");
+    two.headers_mut()
+        .append("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+    api.send(two).await.limited("1");
+    // Wer nur vorn steht, verbraucht nichts.
+    api.all_ok(1, || from("198.51.100.1")).await;
+}
+
+#[tokio::test]
+async fn requests_without_an_address_share_one_quota() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(100, || from("unbekannt")).await;
+    let without = || Request::get("/api/v1/csrf").body(Body::empty()).unwrap();
+    api.all_ok(100, without).await;
+    api.send(from("")).await.limited("1");
+    api.all_ok(1, || from("192.0.2.1")).await;
+}
+
+#[tokio::test]
+async fn one_ipv6_network_is_one_client() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(100, || from("2001:db8:0:1::1")).await;
+    api.all_ok(100, || from("2001:db8:0:1:ffff::2")).await;
+    api.send(from("2001:db8:0:1:aaaa::3")).await.limited("1");
+    api.all_ok(1, || from("2001:db8:0:2::1")).await;
+}
+
+#[tokio::test]
+async fn one_session_gets_100_at_once_and_5_per_second() {
+    let api = api(FakeIam::default()).await;
+    // Von wechselnden Adressen, damit nur die Session zählt.
+    let me = |n: usize, session: &str| {
+        Request::get("/api/v1/me")
+            .header(header::COOKIE, format!("__Host-flagme_session={session}"))
+            .header("X-Forwarded-For", format!("192.0.2.{}", n % 200))
+            .body(Body::empty())
+            .unwrap()
+    };
+    for n in 0..100 {
+        assert_eq!(api.send(me(n, SESSION)).await.status, StatusCode::OK);
+    }
+    api.send(me(100, SESSION)).await.limited("1");
+    assert_eq!(api.calls().len(), 100);
+    api.send(me(100, "andere"))
+        .await
+        .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    api.wait(1_000);
+    for n in 0..5 {
+        assert_eq!(api.send(me(n, SESSION)).await.status, StatusCode::OK);
+    }
+    api.send(me(5, SESSION)).await.limited("1");
+}
+
+#[tokio::test]
+async fn invented_sessions_do_not_get_around_the_address() {
+    let api = api(FakeIam::default()).await;
+    let me = |n: usize| {
+        Request::get("/api/v1/me")
+            .header(
+                header::COOKIE,
+                format!("__Host-flagme_session=erfunden-{n}"),
+            )
+            .header("X-Forwarded-For", "192.0.2.1")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for n in 0..200 {
+        api.send(me(n))
+            .await
+            .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    }
+    api.send(me(200)).await.limited("1");
+    assert_eq!(api.calls().len(), 200);
+}
+
+/// Alle Schritte von Anmelden und Einrichten zählen zusammen.
+#[tokio::test]
+async fn one_address_gets_30_sign_in_steps_and_30_per_minute() {
+    let api = api(FakeIam::default()).await;
+    let steps = [
+        ("/api/v1/setup/start", json!({"token": "x"})),
+        ("/api/v1/setup/finish", finish_body()),
+        ("/api/v1/login/start", json!({})),
+        ("/api/v1/login/finish", finish_body()),
+        (TOTP_LOGIN, totp_login()),
+    ];
+    let request = |n: usize, address: &str| {
+        let (path, body) = &steps[n % steps.len()];
+        Request::post(*path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Forwarded-For", address)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for n in 0..30 {
+        assert_eq!(
+            api.send(request(n, "192.0.2.1")).await.status,
+            StatusCode::OK
+        );
+    }
+    for n in 0..steps.len() {
+        api.send(request(n, "192.0.2.1")).await.limited("2");
+    }
+    assert_eq!(api.calls().len(), 30);
+    // Alles andere geht von dort weiter, und Anmelden von anderswo auch.
+    api.all_ok(1, || from("192.0.2.1")).await;
+    api.all_ok(1, || request(0, "192.0.2.2")).await;
+    api.wait(2_000);
+    api.all_ok(1, || request(0, "192.0.2.1")).await;
+    api.send(request(0, "192.0.2.1")).await.limited("2");
+}
+
+#[tokio::test]
+async fn ten_denials_at_once_use_up_the_session() {
+    let api = api(FakeIam {
+        accounts: Some((Code::PermissionDenied, Some(ErrorReason::PermissionMissing))),
+        ..FakeIam::default()
+    })
+    .await;
+    let denials = |api: &Api| {
+        let calls = api.calls();
+        calls.iter().filter(|c| c.starts_with("list_")).count()
+    };
+    for _ in 0..10 {
+        api.with_cookie("GET", ACCOUNTS, COOKIE)
+            .await
+            .failed(StatusCode::FORBIDDEN, "FORBIDDEN");
+    }
+    api.with_cookie("GET", ACCOUNTS, COOKIE).await.limited("1");
+    assert_eq!(denials(&api), 10);
+    // Auch der nächste Versuch kostet wieder zehn.
+    api.wait(1_000);
+    api.with_cookie("GET", ACCOUNTS, COOKIE)
+        .await
+        .failed(StatusCode::FORBIDDEN, "FORBIDDEN");
+    api.with_cookie("GET", ACCOUNTS, COOKIE).await.limited("2");
+    assert_eq!(denials(&api), 11);
+}
+
+#[tokio::test]
+async fn parallel_denials_do_not_get_around_the_limit() {
+    let api = api(FakeIam {
+        accounts: Some((Code::PermissionDenied, Some(ErrorReason::PermissionMissing))),
+        ..FakeIam::default()
+    })
+    .await;
+    let mut sent = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let router = flagme_api::router(api.state.clone());
+        sent.spawn(router.oneshot(plain("GET", ACCOUNTS, &json!({}), &[])));
+    }
+    let mut statuses = BTreeMap::new();
+    while let Some(response) = sent.join_next().await {
+        let status = response.unwrap().unwrap().status().as_u16();
+        *statuses.entry(status).or_insert(0) += 1;
+    }
+    assert_eq!(statuses, BTreeMap::from([(403, 10), (429, 90)]));
+    let calls = api.calls();
+    let denials = calls.iter().filter(|c| c.starts_with("list_"));
+    assert_eq!(denials.count(), 10);
+}
+
+/// Ohne Antwort weiß die api nicht, ob iam abgelehnt hat.
+#[tokio::test]
+async fn a_dropped_request_gives_nothing_back() {
+    let api = api(FakeIam {
+        hang: true,
+        ..FakeIam::default()
+    })
+    .await;
+    for _ in 0..10 {
+        let sent = api.with_cookie("GET", ACCOUNTS, COOKIE);
+        let dropped = tokio::time::timeout(Duration::from_millis(50), sent).await;
+        assert!(dropped.is_err());
+    }
+    api.with_cookie("GET", ACCOUNTS, COOKIE).await.limited("1");
+}
+
+#[tokio::test]
+async fn allowed_requests_for_accounts_count_once() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(100, || plain("GET", ACCOUNTS, &json!({}), &[]))
+        .await;
+    api.with_cookie("GET", ACCOUNTS, COOKIE).await.limited("1");
+}
+
+/// Anmelden von dieser Adresse, mit gültigem Token über `send`.
+fn login_from(address: &str) -> Request<Body> {
+    Request::post("/api/v1/login/start")
+        .header("X-Forwarded-For", address)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_longest_wait_counts() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(30, || login_from("192.0.2.1")).await;
+    api.all_ok(170, || from("192.0.2.1")).await;
+    api.send(from("192.0.2.1")).await.limited("1");
+    api.send(login_from("192.0.2.1")).await.limited("2");
+    api.wait(2_000);
+    api.all_ok(1, || login_from("192.0.2.1")).await;
+}
+
+#[tokio::test]
+async fn a_refused_request_uses_up_no_other_quota() {
+    let api = api(FakeIam::default()).await;
+    api.all_ok(30, || login_from("192.0.2.1")).await;
+    for _ in 0..200 {
+        api.send(login_from("192.0.2.1")).await.limited("2");
+    }
+    api.all_ok(170, || from("192.0.2.1")).await;
+    api.send(from("192.0.2.1")).await.limited("1");
+
+    let me = || {
+        let address = [("X-Forwarded-For", "192.0.2.2")];
+        plain("GET", "/api/v1/me", &json!({}), &address)
+    };
+    api.all_ok(100, me).await;
+    for _ in 0..200 {
+        api.send(me()).await.limited("1");
+    }
+    api.all_ok(100, || from("192.0.2.2")).await;
+    api.send(from("192.0.2.2")).await.limited("1");
+}
+
+/// Bilder und Formulare fremder Seiten kosten nur das allgemeine Kontingent der Adresse.
+#[tokio::test]
+async fn foreign_pages_cannot_use_up_the_sign_in_steps() {
+    let api = api(FakeIam::default()).await;
+    let address = [("X-Forwarded-For", "192.0.2.1")];
+    for _ in 0..40 {
+        for (method, status) in [
+            ("GET", StatusCode::METHOD_NOT_ALLOWED),
+            ("POST", StatusCode::FORBIDDEN),
+        ] {
+            let foreign = plain(method, "/api/v1/login/start", &json!({}), &address);
+            assert_eq!(api.send_as_is(foreign).await.status, status);
+        }
+    }
+    api.all_ok(30, || login_from("192.0.2.1")).await;
+    api.send(login_from("192.0.2.1")).await.limited("2");
+    // Die Adresse hat trotzdem 80 + 30 Anfragen verbraucht.
+    api.all_ok(90, || from("192.0.2.1")).await;
+    api.send(from("192.0.2.1")).await.limited("1");
+}
+
+/// Andere Antworten mit 403 sind keine Ablehnung und hinterlassen keinen Eintrag.
+#[tokio::test]
+async fn only_forbidden_counts_tenfold() {
+    let api = api(FakeIam::rejecting(
+        Code::FailedPrecondition,
+        ErrorReason::LoginTooOld,
+    ))
+    .await;
+    for _ in 0..100 {
+        api.send_json("POST", TOTP_START, &json!({}))
+            .await
+            .failed(StatusCode::FORBIDDEN, "LOGIN_TOO_OLD");
+    }
+    api.send_json("POST", TOTP_START, &json!({}))
+        .await
+        .limited("1");
+}
+
+#[tokio::test]
+async fn a_rejected_totp_login_takes_at_least_half_a_second() {
+    let timed = async |iam: FakeIam| {
+        let api = api(iam).await;
+        let started = Instant::now();
+        let reply = api.post(TOTP_LOGIN, &totp_login()).await;
+        (reply, started.elapsed())
+    };
+    let rejected = FakeIam::rejecting(Code::InvalidArgument, ErrorReason::LoginRejected);
+    let (reply, took) = timed(rejected).await;
+    reply.failed(StatusCode::UNAUTHORIZED, "LOGIN_FAILED");
+    assert!((500..2_000).contains(&took.as_millis()), "{took:?}");
+    // Wer hineinkommt, wartet nicht.
+    let (reply, took) = timed(FakeIam::default()).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(took.as_millis() < 500, "{took:?}");
 }
