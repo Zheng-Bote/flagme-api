@@ -15,11 +15,15 @@ use service_core::contracts::common::v1::{
     AnonymousPrincipal, ErrorReason, Principal, UserPrincipal, principal::Kind,
 };
 use service_core::contracts::health::{DB, OVERALL};
+use service_core::contracts::iam::v1::account_service_server::{
+    AccountService, AccountServiceServer,
+};
 use service_core::contracts::iam::v1::auth_service_server::{AuthService, AuthServiceServer};
 use service_core::contracts::iam::v1::{
-    FinishLoginRequest, FinishLoginResponse, FinishSetupRequest, FinishSetupResponse,
-    LogoutRequest, LogoutResponse, ResolveSessionRequest, ResolveSessionResponse,
-    StartLoginRequest, StartLoginResponse, StartSetupRequest, StartSetupResponse,
+    Account, FinishLoginRequest, FinishLoginResponse, FinishSetupRequest, FinishSetupResponse,
+    ListAccountsRequest, ListAccountsResponse, LogoutRequest, LogoutResponse,
+    ResolveSessionRequest, ResolveSessionResponse, StartLoginRequest, StartLoginResponse,
+    StartSetupRequest, StartSetupResponse,
 };
 use service_core::health::{Serving, health_reporter};
 use service_core::rejection;
@@ -33,12 +37,16 @@ const USER: &str = "0198c0de-0000-7000-8000-000000000001";
 const CEREMONY: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const SESSION: &str = "sitzung-1";
 const ANONYMOUS: &str = "anonym";
+const ACCOUNTS: &str = "/api/v1/accounts";
+const COOKIE: &str = "__Host-flagme_session=sitzung-1";
 
 /// Kennt genau eine Session. `fail` lässt jeden Aufruf mit diesem Code scheitern.
 #[derive(Clone, Default)]
 struct FakeIam {
     fail: Option<Code>,
     reason: Option<ErrorReason>,
+    /// Nur die Kontenliste scheitert, so.
+    accounts: Option<(Code, Option<ErrorReason>)>,
     /// Antwortet nie.
     hang: bool,
     calls: Arc<Mutex<Vec<String>>>,
@@ -156,10 +164,42 @@ impl AuthService for FakeIam {
     }
 }
 
+#[tonic::async_trait]
+impl AccountService for FakeIam {
+    async fn list_accounts(
+        &self,
+        r: tonic::Request<ListAccountsRequest>,
+    ) -> Result<Response<ListAccountsResponse>, Status> {
+        let r = r.into_inner();
+        // Der Principal kommt unverändert an, auch mit seinen Berechtigungen.
+        assert_eq!(r.principal, Some(Principal { kind: Some(user()) }));
+        self.called(format!("list_accounts {} {}", r.limit, r.offset))
+            .await?;
+        match self.accounts {
+            Some((code, Some(reason))) => {
+                return Err(rejection::status(code, reason, "geheimer Grund"));
+            }
+            Some((code, None)) => return Err(Status::new(code, "geheimer Grund")),
+            None => {}
+        }
+        Ok(Response::new(ListAccountsResponse {
+            accounts: vec![Account {
+                id: USER.into(),
+                user_name: "eva".into(),
+                display_name: "Eva".into(),
+                status: "active".into(),
+                role: "admin".into(),
+            }],
+            total: 7,
+        }))
+    }
+}
+
 fn user() -> Kind {
     Kind::User(UserPrincipal {
         user_id: USER.into(),
-        ..Default::default()
+        group_ids: vec![],
+        permissions: vec!["user.read".into()],
     })
 }
 
@@ -196,6 +236,7 @@ async fn api(iam: FakeIam) -> Api {
         tonic::transport::Server::builder()
             .add_service(health)
             .add_service(AuthServiceServer::new(iam.clone()))
+            .add_service(AccountServiceServer::new(iam.clone()))
             .serve_with_incoming(UnixListenerStream::new(listener)),
     );
     Api {
@@ -380,7 +421,11 @@ async fn outages_are_503_everywhere() {
                 .failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
         }
         let cookie = "__Host-flagme_session=sitzung-1";
-        for (method, path) in [("GET", "/api/v1/me"), ("POST", "/api/v1/logout")] {
+        for (method, path) in [
+            ("GET", "/api/v1/me"),
+            ("GET", ACCOUNTS),
+            ("POST", "/api/v1/logout"),
+        ] {
             api.with_cookie(method, path, cookie)
                 .await
                 .failed(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
@@ -443,6 +488,118 @@ async fn me_asks_iam_on_every_request() {
 }
 
 #[tokio::test]
+async fn accounts_are_a_page_with_its_position() {
+    let api = api(FakeIam::default()).await;
+    for (query, limit, offset) in [
+        ("", 50, 0),
+        ("?limit=1", 1, 0),
+        ("?offset=4294967295&limit=100", 100, u32::MAX),
+    ] {
+        let reply = api
+            .with_cookie("GET", &format!("{ACCOUNTS}{query}"), COOKIE)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.body["data"],
+            json!([{
+                "id": USER, "userName": "eva", "displayName": "Eva",
+                "status": "active", "role": "admin",
+            }])
+        );
+        let meta = &reply.body["meta"];
+        assert_eq!(
+            [&meta["count"], &meta["limit"], &meta["offset"]],
+            [&json!(7), &json!(limit), &json!(offset)]
+        );
+        let called = format!("list_accounts {limit} {offset}");
+        assert_eq!(api.calls().last(), Some(&called));
+    }
+    assert!(!api.woken().await);
+    // Andere Antworten haben keine Seite.
+    let me = api.with_cookie("GET", "/api/v1/me", COOKIE).await;
+    assert_eq!(me.body["meta"].as_object().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn unreadable_pages_never_reach_iam() {
+    let api = api(FakeIam::default()).await;
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=-1",
+        "limit=x",
+        "limit=",
+        "offset=-1",
+        "offset=4294967296",
+        "limit=1&limit=2",
+        "seite=1",
+    ] {
+        api.with_cookie("GET", &format!("{ACCOUNTS}?{query}"), COOKIE)
+            .await
+            .failed(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+    assert!(api.calls().iter().all(|c| c.starts_with("resolve_session")));
+}
+
+#[tokio::test]
+async fn accounts_need_a_session() {
+    let api = api(FakeIam::default()).await;
+    for cookie in [
+        "a=1",
+        "__Host-flagme_session=falsch",
+        "__Host-flagme_session=anonym",
+    ] {
+        api.with_cookie("GET", ACCOUNTS, cookie)
+            .await
+            .failed(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    }
+    assert!(api.calls().iter().all(|c| c.starts_with("resolve_session")));
+    assert!(!api.woken().await);
+}
+
+/// Dem Konto fehlt die Berechtigung: 403. Die api darf iam nicht aufrufen: weiter 503.
+#[tokio::test]
+async fn only_a_missing_permission_is_403_and_wakes_the_audit_log() {
+    let failing = |code, reason| {
+        api(FakeIam {
+            accounts: Some((code, reason)),
+            ..FakeIam::default()
+        })
+    };
+    let missing = Some(ErrorReason::PermissionMissing);
+    let denied = failing(Code::PermissionDenied, missing).await;
+    denied
+        .with_cookie("GET", ACCOUNTS, COOKIE)
+        .await
+        .failed(StatusCode::FORBIDDEN, "FORBIDDEN");
+    assert!(denied.woken().await);
+
+    for (code, status, name) in [
+        (
+            Code::PermissionDenied,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+        ),
+        (
+            Code::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+        ),
+        (
+            Code::Internal,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+        ),
+    ] {
+        let api = failing(code, None).await;
+        api.with_cookie("GET", ACCOUNTS, COOKIE)
+            .await
+            .failed(status, name);
+        assert!(!api.woken().await, "{code:?}");
+    }
+}
+
+#[tokio::test]
 async fn logout_ends_the_session_and_removes_the_cookie() {
     let api = api(FakeIam::default()).await;
     for cookie in ["__Host-flagme_session=sitzung-1", "a=1"] {
@@ -458,7 +615,6 @@ async fn logout_ends_the_session_and_removes_the_cookie() {
 
 #[tokio::test]
 async fn only_changes_in_iam_wake_the_audit_log() {
-    const COOKIE: &str = "__Host-flagme_session=sitzung-1";
     let ok = api(FakeIam::default()).await;
     for path in ["/api/v1/setup/finish", "/api/v1/login/finish"] {
         ok.post(path, &finish_body()).await;

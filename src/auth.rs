@@ -53,18 +53,19 @@ struct Me {
 /// Fehler nach außen. Jede Variante hat genau eine Antwort, damit nichts über
 /// Konten oder Links durchsickert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     InvalidRequest,
     LinkInvalid,
     SetupFailed,
     LoginFailed,
     Unauthenticated,
+    Forbidden,
     Unavailable,
     Internal,
 }
 
 impl Failure {
-    fn respond(self, id: RequestId) -> Response {
+    pub(crate) fn respond(self, id: RequestId) -> Response {
         let (status, code, title, detail) = match self {
             Self::InvalidRequest => (
                 StatusCode::BAD_REQUEST,
@@ -96,6 +97,12 @@ impl Failure {
                 "Nicht angemeldet",
                 "Dafür ist eine Anmeldung nötig.",
             ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                ApiCode::Forbidden,
+                "Nicht erlaubt",
+                "Dafür fehlt die Berechtigung.",
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiCode::ServiceUnavailable,
@@ -120,7 +127,7 @@ pub(crate) fn unavailable(id: RequestId) -> Response {
 
 /// Eine fachliche Ablehnung nennt ihren Grund, die Verträge bestimmen den Code dazu.
 /// Ohne Grund ist es ein Ausfall oder Defekt.
-fn failure(status: &tonic::Status) -> Failure {
+pub(crate) fn failure(status: &tonic::Status) -> Failure {
     let code = status.code();
     let Some(reason) = rejection::reason(status) else {
         tracing::error!(?code, "iam-Aufruf fehlgeschlagen");
@@ -135,6 +142,7 @@ fn failure(status: &tonic::Status) -> Failure {
         Some(ApiCode::SetupFailed) => Failure::SetupFailed,
         Some(ApiCode::LoginFailed) => Failure::LoginFailed,
         Some(ApiCode::Unauthenticated) => Failure::Unauthenticated,
+        Some(ApiCode::Forbidden) => Failure::Forbidden,
         _ => {
             tracing::error!(?code, "iam nennt einen unbekannten Grund");
             Failure::Internal
@@ -181,16 +189,21 @@ fn me(principal: Option<Principal>) -> Option<Me> {
     }
 }
 
-/// Löst die Session bei jedem Request neu über iam auf (AD-8).
-async fn resolve(iam: Channel, session_token: &str) -> Result<Me, Failure> {
+/// Löst die Session bei jedem Request neu über iam auf (AD-8). Der Principal gehört immer
+/// zu einem Konto; ohne gültige Session gibt es keinen.
+pub(crate) async fn resolve(iam: Channel, headers: &HeaderMap) -> Result<Principal, Failure> {
+    let token = cookie::session_token(headers).ok_or(Failure::Unauthenticated)?;
     let resolved = client(iam)
         .resolve_session(ResolveSessionRequest {
-            session_token: session_token.to_owned(),
+            session_token: token.to_owned(),
         })
         .await
         .map_err(|s| failure(&s))?
         .into_inner();
-    me(resolved.principal).ok_or(Failure::Unauthenticated)
+    resolved
+        .principal
+        .filter(|p| matches!(p.kind, Some(Kind::User(_))))
+        .ok_or(Failure::Unauthenticated)
 }
 
 /// Antwort nach Einrichtung oder Anmeldung, bei Erfolg mit Cookie.
@@ -329,9 +342,8 @@ pub async fn get_me(
     Extension(id): Extension<RequestId>,
     headers: HeaderMap,
 ) -> Response {
-    let me = match cookie::session_token(&headers) {
-        Some(token) => resolve(state.iam, token).await,
-        None => Err(Failure::Unauthenticated),
-    };
+    let me = resolve(state.iam, &headers)
+        .await
+        .and_then(|principal| me(Some(principal)).ok_or(Failure::Unauthenticated));
     respond(id, "Angemeldet", "Du bist angemeldet.", me)
 }

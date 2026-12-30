@@ -113,6 +113,7 @@ fn event(kind: AuditEventKind, request: Option<Uuid>) -> AuditEvent {
         account_id: Uuid::now_v7().to_string(),
         request_id: request.map(|id| id.to_string()),
         occurred_at_micros: 1_798_549_200_123_456,
+        permission: (kind == AuditEventKind::ActionDenied).then(|| "user.read".into()),
     }
 }
 
@@ -157,7 +158,7 @@ async fn a_fresh_schema_is_empty() {
     let checked = db::check_schema(&w.app, SCHEMA, MIN_SCHEMA_VERSION).await;
     assert_eq!(checked, Ok(()));
     assert_eq!(w.stored().await, 0);
-    // Nichts außer ID, Art, Konto, Request-ID und Zeit (AD-44).
+    // Nichts außer ID, Art, Konto, Request-ID, Zeit und Berechtigung (AD-44).
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name::text FROM information_schema.columns
          WHERE table_schema = 'audit' AND table_name = 'events' ORDER BY ordinal_position",
@@ -167,14 +168,21 @@ async fn a_fresh_schema_is_empty() {
     .unwrap();
     assert_eq!(
         columns,
-        ["id", "kind", "account_id", "request_id", "occurred_at"]
+        [
+            "id",
+            "kind",
+            "account_id",
+            "request_id",
+            "occurred_at",
+            "permission"
+        ]
     );
 }
 
 #[tokio::test]
 #[ignore = "braucht flagme_test"]
 async fn events_are_stored_unchanged_and_acknowledged() {
-    type Row = (String, String, String, Option<String>, i64);
+    type Row = (String, String, String, Option<String>, i64, Option<String>);
     let mut w = world().await;
     let request = Uuid::now_v7();
     let sent = [
@@ -186,6 +194,7 @@ async fn events_are_stored_unchanged_and_acknowledged() {
         ),
         (AuditEventKind::SignedIn, "signed_in", Some(request)),
         (AuditEventKind::SignedOut, "signed_out", Some(request)),
+        (AuditEventKind::ActionDenied, "action_denied", Some(request)),
     ];
     let mut expected: Vec<Row> = Vec::new();
     for (kind, stored, request) in sent {
@@ -196,13 +205,14 @@ async fn events_are_stored_unchanged_and_acknowledged() {
             event.account_id.clone(),
             event.request_id.clone(),
             event.occurred_at_micros,
+            (kind == AuditEventKind::ActionDenied).then(|| "user.read".into()),
         ));
         w.happened(event);
     }
     assert!(!w.collect().await.unwrap());
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id::text, kind, account_id::text, request_id::text,
-                (extract(epoch FROM occurred_at) * 1000000)::bigint
+                (extract(epoch FROM occurred_at) * 1000000)::bigint, permission
          FROM audit.events ORDER BY id",
     )
     .fetch_all(&mut w.owner)
