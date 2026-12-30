@@ -1,5 +1,6 @@
 //! Öffentliche HTTP-Schnittstelle (BFF).
 
+pub mod accounts;
 pub mod audit;
 pub mod auth;
 mod cookie;
@@ -33,7 +34,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 1;
+pub const MIN_SCHEMA_VERSION: i64 = 2;
 
 /// Größte Anfrage; Antworten von Passkeys bleiben weit darunter.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -56,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login/finish", post(auth::finish_login))
         .route("/api/v1/logout", post(auth::logout))
         .route("/api/v1/me", get(auth::get_me))
+        .route("/api/v1/accounts", get(accounts::list_accounts))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

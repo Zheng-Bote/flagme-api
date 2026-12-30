@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use service_core::client::Channel;
 use service_core::context;
+use service_core::contracts::Permission;
 use service_core::contracts::iam::v1::audit_service_client::AuditServiceClient;
 use service_core::contracts::iam::v1::{
     AckEventsRequest, AuditEvent, AuditEventKind, ListEventsRequest,
@@ -77,6 +78,7 @@ const fn stored(kind: AuditEventKind) -> Option<&'static str> {
         AuditEventKind::PasskeyRegistered => Some("passkey_registered"),
         AuditEventKind::SignedIn => Some("signed_in"),
         AuditEventKind::SignedOut => Some("signed_out"),
+        AuditEventKind::ActionDenied => Some("action_denied"),
     }
 }
 
@@ -88,6 +90,7 @@ struct Rows {
     accounts: Vec<Uuid>,
     requests: Vec<Option<Uuid>>,
     micros: Vec<i64>,
+    permissions: Vec<Option<&'static str>>,
 }
 
 impl Rows {
@@ -101,11 +104,21 @@ impl Rows {
             Some(id) => Some(Uuid::parse_str(id).ok()?),
             None => None,
         };
+        // Genau eine Ablehnung nennt eine Berechtigung. Passt das nicht oder ist sie
+        // unbekannt, wiese die Datenbank sonst alle Einträge der Antwort ab.
+        let permission = match (event.kind(), &event.permission) {
+            (AuditEventKind::ActionDenied, Some(name)) => {
+                Some(Permission::from_name(name)?.as_str())
+            }
+            (AuditEventKind::ActionDenied, None) | (_, Some(_)) => return None,
+            (_, None) => None,
+        };
         self.ids.push(id);
         self.kinds.push(kind);
         self.accounts.push(account);
         self.requests.push(request);
         self.micros.push(event.occurred_at_micros);
+        self.permissions.push(permission);
         Some(())
     }
 }
@@ -130,11 +143,12 @@ impl Collector {
         let mut tx = db::begin(&self.pool).await?;
         // Ohne Angabe der Spalte: Die verlangte ein Leserecht, das die Rolle nicht hat.
         sqlx::query(
-            "INSERT INTO audit.events (id, kind, account_id, request_id, occurred_at)
+            "INSERT INTO audit.events (id, kind, account_id, request_id, occurred_at, permission)
              SELECT id, kind, account_id, request_id,
-                    timestamptz 'epoch' + micros * interval '1 microsecond'
-             FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::bigint[])
-                  AS e (id, kind, account_id, request_id, micros)
+                    timestamptz 'epoch' + micros * interval '1 microsecond', permission
+             FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::bigint[],
+                         $6::text[])
+                  AS e (id, kind, account_id, request_id, micros, permission)
              ON CONFLICT DO NOTHING",
         )
         .bind(&rows.ids)
@@ -142,6 +156,7 @@ impl Collector {
         .bind(&rows.accounts)
         .bind(&rows.requests)
         .bind(&rows.micros)
+        .bind(&rows.permissions)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -213,6 +228,7 @@ mod tests {
             account_id: Uuid::from_u128(2).to_string(),
             request_id: Some(Uuid::from_u128(3).to_string()),
             occurred_at_micros: 4,
+            permission: None,
         }
     }
 
@@ -225,6 +241,12 @@ mod tests {
             ..event()
         };
         assert!(rows.push(&without_request).is_some());
+        let denied = AuditEvent {
+            kind: AuditEventKind::ActionDenied.into(),
+            permission: Some("user.read".into()),
+            ..event()
+        };
+        assert!(rows.push(&denied).is_some());
         for broken in [
             AuditEvent { kind: 0, ..event() },
             AuditEvent {
@@ -243,12 +265,28 @@ mod tests {
                 request_id: Some(String::new()),
                 ..event()
             },
+            // Berechtigung fehlt, ist unbekannt oder gehört nicht dazu.
+            AuditEvent {
+                kind: AuditEventKind::ActionDenied.into(),
+                ..event()
+            },
+            AuditEvent {
+                kind: AuditEventKind::ActionDenied.into(),
+                permission: Some("aus.der.zukunft".into()),
+                ..event()
+            },
+            AuditEvent {
+                permission: Some("user.read".into()),
+                ..event()
+            },
         ] {
             assert!(rows.push(&broken).is_none(), "{broken:?}");
         }
-        assert_eq!(rows.requests, [Some(Uuid::from_u128(3)), None]);
+        let request = Some(Uuid::from_u128(3));
+        assert_eq!(rows.requests, [request, None, request]);
+        assert_eq!(rows.permissions, [None, None, Some("user.read")]);
         let lengths = [rows.ids.len(), rows.kinds.len(), rows.accounts.len()];
-        assert_eq!((lengths, rows.micros.len()), ([2; 3], 2));
+        assert_eq!((lengths, rows.micros.len()), ([3; 3], 3));
     }
 
     #[tokio::test]

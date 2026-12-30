@@ -73,6 +73,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -88,6 +89,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -385,7 +387,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flagme-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -408,8 +410,8 @@ dependencies = [
 
 [[package]]
 name = "flagme-contracts"
-version = "0.4.0"
-source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.4.0#ca0ad7e57767dea59c7cd42f23364199bad5f8fb"
+version = "0.5.0"
+source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.5.0#ff72e85b3acb598f2e89e8bdf4962ca66f242e10"
 dependencies = [
  "prost",
  "tonic",
@@ -418,8 +420,8 @@ dependencies = [
 
 [[package]]
 name = "flagme-service-core"
-version = "0.4.0"
-source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.4.0#e5a25d484a80865986f12d2d40296f5e83444ef7"
+version = "0.5.0"
+source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.5.0#7598d377b587f131beaf9f1485e7d3608a57c7cd"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1369,6 +1371,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1455,6 +1463,18 @@ dependencies = [
  "itoa",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "serde_urlencoded"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd"
+dependencies = [
+ "form_urlencoded",
+ "itoa",
+ "ryu",
+ "serde",
 ]
 
 [[package]]

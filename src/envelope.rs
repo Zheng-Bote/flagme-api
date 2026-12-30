@@ -15,6 +15,17 @@ pub struct Meta {
     #[serde(with = "time::serde::rfc3339")]
     timestamp: OffsetDateTime,
     version: &'static str,
+    #[serde(flatten)]
+    page: Option<Page>,
+}
+
+/// Nur bei Sammlungen mit `limit` und `offset` (AD-31).
+#[derive(Debug, Serialize)]
+struct Page {
+    /// Zahl aller Einträge, nicht nur der gelieferten.
+    count: u64,
+    limit: u32,
+    offset: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,9 +58,20 @@ impl<T> Envelope<T> {
             meta: Meta {
                 timestamp: OffsetDateTime::now_utc(),
                 version: env!("CARGO_PKG_VERSION"),
+                page: None,
             },
             data,
         }
+    }
+
+    #[must_use]
+    pub fn page(mut self, count: u64, limit: u32, offset: u32) -> Self {
+        self.meta.page = Some(Page {
+            count,
+            limit,
+            offset,
+        });
+        self
     }
 }
 
